@@ -5,20 +5,22 @@ This is the main application module that ties everything together:
   - Initializes Firebase (via config import)
   - Configures CORS for frontend communication
   - Includes API routers (orders, etc.)
+  - WebSocket endpoint for real-time trade events
   - Provides a health check endpoint
 
 Architecture:
-  main.py          → App setup, CORS, router registration
+  main.py          → App setup, CORS, router registration, WebSocket endpoint
   config.py        → Firebase Admin SDK init, Firestore client
   auth.py          → Token verification dependency
   models.py        → Pydantic request/response schemas
   routes/orders.py → REST endpoints for trading
+  ws_manager.py    → ConnectionManager for WebSocket broadcast
 """
 
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 
@@ -28,6 +30,7 @@ load_dotenv()
 # This import triggers Firebase Admin SDK initialization
 from config import db  # noqa: E402
 from routes.orders import router as orders_router  # noqa: E402
+from ws_manager import manager  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -56,7 +59,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="StockGame Engine",
-    version="0.2.0",
+    version="0.3.0",
     description="Real-time virtual stock trading engine with Firebase & WebSockets",
     lifespan=lifespan,
 )
@@ -92,6 +95,36 @@ app.include_router(orders_router)
 
 
 # ---------------------------------------------------------------------------
+# WebSocket Endpoint — /ws/trades
+# ---------------------------------------------------------------------------
+# Frontend clients connect here to receive real-time trade events.
+#
+# How it works:
+#   1. Browser opens: new WebSocket("ws://localhost:8000/ws/trades")
+#   2. Server accepts and adds to ConnectionManager's set
+#   3. Connection stays open (keep-alive loop)
+#   4. When Matching Engine executes a trade → manager.broadcast(event)
+#   5. This endpoint's send_text pushes it to the browser
+#   6. On disconnect (browser close, network drop) → cleanup
+# ---------------------------------------------------------------------------
+
+@app.websocket("/ws/trades")
+async def websocket_trades(websocket: WebSocket):
+    await manager.connect(websocket)
+    try:
+        while True:
+            # Keep the connection alive by waiting for any client message.
+            # The frontend can send "ping" or anything — we just need the
+            # receive loop to detect disconnects.
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        manager.disconnect(websocket)
+    except Exception:
+        # Catch-all for unexpected errors (network resets, etc.)
+        manager.disconnect(websocket)
+
+
+# ---------------------------------------------------------------------------
 # Health check — always keep this for load balancers & uptime monitors
 # ---------------------------------------------------------------------------
 
@@ -100,6 +133,7 @@ async def health_check():
     return {
         "status": "ok",
         "service": "stockgame-engine",
-        "version": "0.2.0",
+        "version": "0.3.0",
         "firebase": db is not None,
+        "ws_clients": manager.client_count,
     }
