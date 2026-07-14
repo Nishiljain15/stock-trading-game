@@ -17,6 +17,7 @@ Architecture:
   ws_manager.py    → ConnectionManager for WebSocket broadcast
 """
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 
@@ -31,14 +32,21 @@ load_dotenv()
 from config import db  # noqa: E402
 from routes.orders import router as orders_router  # noqa: E402
 from ws_manager import manager  # noqa: E402
+from market_data import yahoo_client  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
 # Lifespan — runs on startup and shutdown
 # ---------------------------------------------------------------------------
-# In FastAPI, the lifespan context manager replaces the old @app.on_event
-# pattern. It's the modern way to handle startup/shutdown logic.
-# We'll add the Yahoo Finance WebSocket connection here in Step 7.
+# The lifespan context manager is the modern way to handle startup/shutdown.
+# On startup, we launch the Yahoo Finance WebSocket as a background task.
+# On shutdown, we gracefully stop it.
+#
+# KEY CONCEPT: asyncio.create_task()
+# This schedules the yahoo_client.start() coroutine to run concurrently
+# with the FastAPI request handlers. It does NOT block — the server
+# starts accepting requests immediately while the Yahoo WS runs in
+# the background on the same event loop.
 # ---------------------------------------------------------------------------
 
 @asynccontextmanager
@@ -47,10 +55,22 @@ async def lifespan(app: FastAPI):
     print("🚀 StockGame Engine starting up...")
     print(f"✅ Firestore connected: {db is not None}")
 
+    # Launch Yahoo Finance WebSocket as a background task.
+    # asyncio.create_task() returns immediately — the task runs concurrently.
+    yahoo_task = asyncio.create_task(yahoo_client.start())
+    print("📊 Yahoo Finance background task launched.")
+
     yield  # App is running — handles requests between startup and shutdown
 
     # ── SHUTDOWN ──
     print("🛑 StockGame Engine shutting down...")
+    await yahoo_client.stop()
+    yahoo_task.cancel()
+    try:
+        await yahoo_task
+    except asyncio.CancelledError:
+        pass
+    print("✅ Yahoo Finance client stopped.")
 
 
 # ---------------------------------------------------------------------------

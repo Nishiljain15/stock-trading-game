@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 from config import db
 from auth import get_current_user
+from market_data import yahoo_client
 from models import (
     PlaceOrderRequest,
     OrderResponse,
@@ -126,6 +127,11 @@ async def place_order(
 
     # doc_ref is a tuple: (timestamp, document_reference)
     order_id = doc_ref[1].id
+
+    # ── 5. Notify Yahoo client to subscribe to this symbol ──
+    # If this is a new symbol we weren't tracking, the Yahoo WS
+    # will add it to the subscription in real-time.
+    await yahoo_client.add_symbol(order.symbol.upper())
 
     return OrderResponse(
         id=order_id,
