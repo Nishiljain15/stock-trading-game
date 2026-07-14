@@ -1,0 +1,35 @@
+# ──────────────────────────────────────────────────────────
+# Root .gitignore for the StockGame monorepo
+# ──────────────────────────────────────────────────────────
+
+# ── Python ──
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+venv/
+.venv/
+env/
+
+# ── Node / Next.js ──
+node_modules/
+.next/
+out/
+
+# ── Environment & Secrets ──
+.env
+.env.*
+*.pem
+firebase-service-account.json
+
+# ── IDE ──
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# ── Misc ──
+*.log
