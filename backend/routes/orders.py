@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from config import db
 from auth import get_current_user
 from market_data import yahoo_client
+from engine import engine
 from models import (
     PlaceOrderRequest,
     OrderResponse,
@@ -132,6 +133,9 @@ async def place_order(
     # If this is a new symbol we weren't tracking, the Yahoo WS
     # will add it to the subscription in real-time.
     await yahoo_client.add_symbol(order.symbol.upper())
+
+    # ── 6. Add to engine's in-memory cache for immediate matching ──
+    engine.add_order(order_id, order_data)
 
     return OrderResponse(
         id=order_id,

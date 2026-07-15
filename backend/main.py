@@ -33,20 +33,21 @@ from config import db  # noqa: E402
 from routes.orders import router as orders_router  # noqa: E402
 from ws_manager import manager  # noqa: E402
 from market_data import yahoo_client  # noqa: E402
+from engine import engine  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
 # Lifespan — runs on startup and shutdown
 # ---------------------------------------------------------------------------
-# The lifespan context manager is the modern way to handle startup/shutdown.
-# On startup, we launch the Yahoo Finance WebSocket as a background task.
-# On shutdown, we gracefully stop it.
+# On startup:
+#   1. Load active orders from Firestore into the engine's in-memory cache
+#   2. Wire the engine's on_tick as the Yahoo client's callback
+#   3. Launch the Yahoo Finance WebSocket as a background task
 #
-# KEY CONCEPT: asyncio.create_task()
-# This schedules the yahoo_client.start() coroutine to run concurrently
-# with the FastAPI request handlers. It does NOT block — the server
-# starts accepting requests immediately while the Yahoo WS runs in
-# the background on the same event loop.
+# This is the moment where all the pieces connect:
+#   Yahoo WS tick → engine.on_tick() → check orders → execute trades
+#                                                    → update Firestore
+#                                                    → broadcast to frontends
 # ---------------------------------------------------------------------------
 
 @asynccontextmanager
@@ -55,8 +56,13 @@ async def lifespan(app: FastAPI):
     print("🚀 StockGame Engine starting up...")
     print(f"✅ Firestore connected: {db is not None}")
 
-    # Launch Yahoo Finance WebSocket as a background task.
-    # asyncio.create_task() returns immediately — the task runs concurrently.
+    # 1. Load active orders into the matching engine's in-memory cache
+    engine.load_from_firestore()
+
+    # 2. Wire the engine as the tick handler (replaces the placeholder)
+    yahoo_client.on_tick = engine.on_tick
+
+    # 3. Launch Yahoo Finance WebSocket as a background task
     yahoo_task = asyncio.create_task(yahoo_client.start())
     print("📊 Yahoo Finance background task launched.")
 
@@ -153,7 +159,9 @@ async def health_check():
     return {
         "status": "ok",
         "service": "stockgame-engine",
-        "version": "0.3.0",
+        "version": "0.4.0",
         "firebase": db is not None,
         "ws_clients": manager.client_count,
+        "active_orders": engine.active_order_count,
+        "tracked_symbols": list(engine.tracked_symbols),
     }
