@@ -1,33 +1,10 @@
 """
-Matching Engine — The Core Trade Execution Logic
-===================================================
-This is the brain of the trading game. It:
-
-1. Maintains an in-memory cache of all active orders (PENDING + ENTRY_HIT)
-2. Receives live price ticks from the Yahoo Finance WebSocket
-3. Compares each tick against cached orders for that symbol
-4. Triggers entries, targets, and stop-losses when prices match
-5. Updates Firestore (order status, user balance, global log)
-6. Broadcasts events to all connected frontends via WebSocket
-
-Order Lifecycle:
-    PENDING ──(LTP hits entryPrice)──→ ENTRY_HIT ──(LTP hits target)──→ TARGET_HIT
-                                          │
-                                          └──(LTP hits stopLoss)──→ STOPLOSS_HIT
-
-Balance Accounting:
-    ENTRY HIT:  balance -= entryPrice × quantity
-    EXIT  HIT:  balance += entryPrice × quantity + pnl
-    BUY  P&L:   (exitPrice - entryPrice) × quantity
-    SELL P&L:   (entryPrice - exitPrice) × quantity
-
-Performance:
-    Orders are cached in memory as {symbol: [orders]} for O(1) lookup.
-    Firestore is only written to on state transitions (not every tick).
+Matching Engine — Limit opens + SL/TP/liquidation on open positions.
 """
 
 from datetime import datetime, timezone
-from typing import Any
+from time import monotonic
+from typing import Any, Optional
 
 from google.cloud.firestore_v1 import FieldFilter
 
@@ -35,379 +12,452 @@ from config import db
 from ws_manager import manager
 
 
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def unrealized_pnl(position_type: str, entry: float, price: float, qty: int) -> float:
+    if position_type == "LONG":
+        return round((price - entry) * qty, 2)
+    return round((entry - price) * qty, 2)
+
+
 class MatchingEngine:
-    """
-    Real-time trade matching engine.
-
-    Caches active orders in memory and compares them against live price
-    ticks. When a price level is hit, executes the trade and updates
-    Firestore + broadcasts to frontends.
-    """
-
     def __init__(self):
-        # In-memory cache: {symbol: [order_dict, ...]}
-        # Each order_dict includes an "id" field with the Firestore doc ID.
-        self._orders: dict[str, list[dict[str, Any]]] = {}
-        # Track the last seen price for each symbol (for debugging)
+        # PENDING open orders awaiting limit fill: {symbol: [order, ...]}
+        self._pending: dict[str, list[dict[str, Any]]] = {}
+        # OPEN positions for SL/TP/liq: {symbol: [position, ...]}
+        self._positions: dict[str, list[dict[str, Any]]] = {}
         self._last_prices: dict[str, float] = {}
+        self._last_price_times: dict[str, float] = {}
 
-    # ───────────────────────────────────────────────────────────────────
-    # CACHE MANAGEMENT
-    # ───────────────────────────────────────────────────────────────────
+    # ── Load / cache ─────────────────────────────────────────────────────
 
     def load_from_firestore(self):
-        """
-        Load all PENDING and ENTRY_HIT orders from Firestore into memory.
-        Called once on startup. After that, the cache is maintained
-        incrementally via add_order() and removals after execution.
-        """
-        self._orders.clear()
+        self._pending.clear()
+        self._positions.clear()
 
-        active_orders = db.collection("orders").where(
-            filter=FieldFilter("status", "in", ["PENDING", "ENTRY_HIT"])
-        ).stream()
+        pending_docs = (
+            db.collection("orders")
+            .where(filter=FieldFilter("status", "==", "PENDING"))
+            .stream()
+        )
+        pcount = 0
+        for doc in pending_docs:
+            data = doc.to_dict()
+            if data.get("action") != "OPEN":
+                continue
+            data["id"] = doc.id
+            sym = data.get("symbol", "")
+            if sym:
+                self._pending.setdefault(sym, []).append(data)
+                pcount += 1
 
-        count = 0
-        for doc in active_orders:
+        opens = (
+            db.collection("positions")
+            .where(filter=FieldFilter("status", "==", "OPEN"))
+            .stream()
+        )
+        ocount = 0
+        for doc in opens:
             data = doc.to_dict()
             data["id"] = doc.id
-            symbol = data.get("symbol", "")
-            if symbol:
-                self._orders.setdefault(symbol, []).append(data)
-                count += 1
+            sym = data.get("symbol", "")
+            if sym:
+                self._positions.setdefault(sym, []).append(data)
+                ocount += 1
 
-        print(f"⚡ Engine loaded {count} active orders across "
-              f"{len(self._orders)} symbols.")
+        print(
+            f"⚡ Engine loaded {pcount} pending orders, "
+            f"{ocount} open positions across "
+            f"{len(self.tracked_symbols)} symbols."
+        )
 
-    def add_order(self, order_id: str, order_data: dict):
-        """
-        Add a newly placed order to the in-memory cache.
-        Called by the REST endpoint after writing to Firestore.
-        """
-        order_data["id"] = order_id
-        symbol = order_data.get("symbol", "")
-        if symbol:
-            self._orders.setdefault(symbol, []).append(order_data)
-            print(f"⚡ Added order {order_id} for {symbol} to engine cache.")
+    def add_pending_order(self, order_id: str, order_data: dict):
+        cached = {**order_data, "id": order_id}
+        sym = cached.get("symbol", "")
+        if sym:
+            self._pending.setdefault(sym, []).append(cached)
+            print(f"⚡ Pending order {order_id} for {sym}")
 
-    def _remove_order(self, symbol: str, order_id: str):
-        """Remove an order from the cache after full execution."""
-        if symbol in self._orders:
-            self._orders[symbol] = [
-                o for o in self._orders[symbol] if o.get("id") != order_id
+    def add_position(self, position_id: str, position_data: dict):
+        cached = {**position_data, "id": position_id}
+        sym = cached.get("symbol", "")
+        if sym:
+            self._positions.setdefault(sym, []).append(cached)
+            print(f"⚡ Open position {position_id} for {sym}")
+
+    def remove_pending(self, symbol: str, order_id: str):
+        if symbol in self._pending:
+            self._pending[symbol] = [
+                o for o in self._pending[symbol] if o.get("id") != order_id
             ]
-            # Clean up empty symbol entries
-            if not self._orders[symbol]:
-                del self._orders[symbol]
+            if not self._pending[symbol]:
+                del self._pending[symbol]
 
-    # ───────────────────────────────────────────────────────────────────
-    # TICK HANDLER — called for every price tick from Yahoo Finance
-    # ───────────────────────────────────────────────────────────────────
+    def remove_position(self, symbol: str, position_id: str):
+        if symbol in self._positions:
+            self._positions[symbol] = [
+                p for p in self._positions[symbol] if p.get("id") != position_id
+            ]
+            if not self._positions[symbol]:
+                del self._positions[symbol]
+
+    def get_position(self, position_id: str) -> Optional[dict]:
+        for positions in self._positions.values():
+            for p in positions:
+                if p.get("id") == position_id:
+                    return p
+        return None
+
+    def last_price(self, symbol: str, max_age: Optional[float] = None) -> Optional[float]:
+        price = self._last_prices.get(symbol)
+        if price is None:
+            return None
+        if max_age is not None:
+            updated_at = self._last_price_times.get(symbol, 0)
+            if monotonic() - updated_at > max_age:
+                return None
+        return price
+
+    def record_price(self, symbol: str, price: float):
+        """Cache a valid quote and when it was observed."""
+        if symbol and price > 0:
+            self._last_prices[symbol] = price
+            self._last_price_times[symbol] = monotonic()
+
+    # ── Tick handler ─────────────────────────────────────────────────────
 
     async def on_tick(self, tick: dict):
-        """
-        Process a single price tick against all active orders for that symbol.
-
-        This is the hot path — called potentially hundreds of times per second.
-        Must be fast. All Firestore writes happen only on state transitions.
-        """
         symbol = tick.get("symbol", "")
-        price = tick.get("price", 0.0)
-
+        price = float(tick.get("price", 0) or 0)
         if not symbol or price <= 0:
             return
 
-        self._last_prices[symbol] = price
+        self.record_price(symbol, price)
 
-        # Get active orders for this symbol
-        orders = self._orders.get(symbol)
-        if not orders:
+        # Forward ordinary market ticks to connected dashboards. Previously the
+        # browser only heard about executions, so LTP and unrealized P&L stayed
+        # frozen between trades even though the engine had the latest price.
+        await manager.broadcast({
+            "type": "PRICE_TICK",
+            "symbol": symbol,
+            "price": price,
+            "change": tick.get("change"),
+            "changePercent": tick.get("changePercent"),
+            "dayHigh": tick.get("dayHigh"),
+            "dayLow": tick.get("dayLow"),
+            "timestamp": tick.get("time"),
+        })
+
+        for order in list(self._pending.get(symbol, [])):
+            try:
+                await self._try_fill_open(order, price)
+            except Exception as e:
+                print(f"⚠️  Fill error {order.get('id')}: {e}")
+
+        for position in list(self._positions.get(symbol, [])):
+            try:
+                await self._check_position_exits(position, price)
+            except Exception as e:
+                print(f"⚠️  Exit error {position.get('id')}: {e}")
+
+    async def _try_fill_open(self, order: dict, price: float):
+        if order.get("status") != "PENDING":
             return
 
-        # Iterate over a copy — we may modify the list during iteration
-        for order in orders.copy():
-            status = order.get("status")
-            order_id = order.get("id")
+        ptype = order.get("positionType")
+        limit_price = float(order.get("limitPrice", 0))
+        hit = False
+        if ptype == "LONG" and price <= limit_price:
+            hit = True
+        elif ptype == "SHORT" and price >= limit_price:
+            hit = True
 
-            try:
-                if status == "PENDING":
-                    await self._check_entry(order_id, order, price)
-                elif status == "ENTRY_HIT":
-                    await self._check_exit(order_id, order, price)
-            except Exception as e:
-                print(f"⚠️  Engine error on order {order_id}: {e}")
+        if hit:
+            await self._execute_open(order, fill_price=limit_price, market_price=price)
 
-    # ───────────────────────────────────────────────────────────────────
-    # ENTRY CHECK — has the price reached the entry level?
-    # ───────────────────────────────────────────────────────────────────
-
-    async def _check_entry(self, order_id: str, order: dict, price: float):
-        """
-        Check if the current price triggers an order's entry.
-
-        BUY:  triggers when price ≤ entryPrice (price drops to buy level)
-        SELL: triggers when price ≥ entryPrice (price rises to sell level)
-        """
-        side = order.get("side")
-        entry_price = order.get("entryPrice", 0)
-
-        triggered = False
-        if side == "BUY" and price <= entry_price:
-            triggered = True
-        elif side == "SELL" and price >= entry_price:
-            triggered = True
-
-        if triggered:
-            await self._execute_entry(order_id, order, price)
-
-    # ───────────────────────────────────────────────────────────────────
-    # EXIT CHECK — has the price hit target or stop-loss?
-    # ───────────────────────────────────────────────────────────────────
-
-    async def _check_exit(self, order_id: str, order: dict, price: float):
-        """
-        Check if the current price triggers target (profit) or stop-loss.
-
-        BUY positions:
-            Target:    price ≥ targetPrice (price rose to profit level)
-            Stop-loss: price ≤ stopLoss   (price dropped to loss level)
-
-        SELL positions:
-            Target:    price ≤ targetPrice (price dropped to profit level)
-            Stop-loss: price ≥ stopLoss   (price rose to loss level)
-        """
-        side = order.get("side")
-        target_price = order.get("targetPrice", 0)
-        stop_loss = order.get("stopLoss", 0)
-
-        if side == "BUY":
-            if price >= target_price:
-                await self._execute_exit(
-                    order_id, order, price, "TARGET_HIT", target_price
-                )
-            elif price <= stop_loss:
-                await self._execute_exit(
-                    order_id, order, price, "STOPLOSS_HIT", stop_loss
-                )
-        elif side == "SELL":
-            if price <= target_price:
-                await self._execute_exit(
-                    order_id, order, price, "TARGET_HIT", target_price
-                )
-            elif price >= stop_loss:
-                await self._execute_exit(
-                    order_id, order, price, "STOPLOSS_HIT", stop_loss
-                )
-
-    # ───────────────────────────────────────────────────────────────────
-    # EXECUTE ENTRY — entry price was hit
-    # ───────────────────────────────────────────────────────────────────
-
-    async def _execute_entry(self, order_id: str, order: dict, price: float):
-        """
-        Entry price triggered. Actions:
-        1. Deduct entryPrice × quantity from user's balance
-        2. Update order status to ENTRY_HIT in Firestore
-        3. Write to globalLog
-        4. Update in-memory cache
-        5. Broadcast to frontends
-        """
+    async def _execute_open(self, order: dict, fill_price: float, market_price: float):
+        order_id = order["id"]
         uid = order["userId"]
         user_name = order["userName"]
         symbol = order["symbol"]
-        side = order["side"]
-        quantity = order["quantity"]
-        entry_price = order["entryPrice"]
-        now = datetime.now(timezone.utc)
+        ptype = order["positionType"]
+        quantity = int(order["quantity"])
+        target = float(order["targetPrice"])
+        stop = float(order["stopLoss"])
+        now = _now()
+        notional = round(fill_price * quantity, 2)
 
-        cost = entry_price * quantity
-
-        print(f"🎯 ENTRY HIT: {side} {symbol} × {quantity} @ ₹{entry_price} "
-              f"(LTP: ₹{price}) | User: {user_name}")
-
-        # ── 1. Deduct balance ──
         user_ref = db.collection("users").document(uid)
         user_doc = user_ref.get()
-
         if not user_doc.exists:
-            print(f"⚠️  User {uid} not found, skipping entry execution.")
+            await self._cancel_order(order, reason="User missing")
             return
 
-        current_balance = user_doc.to_dict().get("balance", 0)
-
-        if current_balance < cost:
-            # Insufficient balance at execution time — cancel the order
-            print(f"⚠️  Insufficient balance for {user_name}. "
-                  f"Need ₹{cost:,.2f}, have ₹{current_balance:,.2f}. "
-                  f"Marking order as STOPLOSS_HIT.")
-            # Mark as stoploss to indicate it couldn't execute
-            db.collection("orders").document(order_id).update({
-                "status": "STOPLOSS_HIT",
-                "executedAt": now,
-                "pnl": 0,
-            })
-            self._remove_order(symbol, order_id)
+        balance = float(user_doc.to_dict().get("balance", 0))
+        if balance < notional:
+            await self._cancel_order(
+                order, reason=f"Insufficient cash (need ₹{notional:,.2f})"
+            )
             return
 
-        new_balance = current_balance - cost
+        # Deduct cash: long cost OR short collateral (100%)
+        new_balance = round(balance - notional, 2)
         user_ref.update({"balance": new_balance})
 
-        # ── 2. Update order status ──
-        db.collection("orders").document(order_id).update({
-            "status": "ENTRY_HIT",
-            "executedAt": now,
-        })
-
-        # ── 3. Update in-memory cache ──
-        order["status"] = "ENTRY_HIT"
-        order["executedAt"] = now
-
-        # ── 4. Write to globalLog ──
-        log_entry = {
-            "orderId": order_id,
+        pos_data = {
             "userId": uid,
             "userName": user_name,
             "symbol": symbol,
-            "side": side,
-            "event": "ENTRY_HIT",
-            "price": entry_price,
-            "pnl": None,
-            "timestamp": now,
-        }
-        db.collection("globalLog").add(log_entry)
-
-        # ── 5. Broadcast to all connected frontends ──
-        await manager.broadcast({
-            "type": "TRADE_EVENT",
-            "event": "ENTRY_HIT",
-            "orderId": order_id,
-            "userId": uid,
-            "userName": user_name,
-            "symbol": symbol,
-            "side": side,
+            "positionType": ptype,
             "quantity": quantity,
-            "price": entry_price,
-            "newBalance": new_balance,
-            "pnl": None,
-            "timestamp": now.isoformat(),
+            "entryPrice": fill_price,
+            "targetPrice": target,
+            "stopLoss": stop,
+            "status": "OPEN",
+            "realizedPnl": 0.0,
+            "openedAt": now,
+            "closedAt": None,
+            "openOrderId": order_id,
+        }
+        _, pos_ref = db.collection("positions").add(pos_data)
+        position_id = pos_ref.id
+
+        db.collection("orders").document(order_id).update({
+            "status": "EXECUTED",
+            "executedAt": now,
+            "filledPrice": fill_price,
+            "positionId": position_id,
         })
 
-    # ───────────────────────────────────────────────────────────────────
-    # EXECUTE EXIT — target or stop-loss was hit
-    # ───────────────────────────────────────────────────────────────────
+        order["status"] = "EXECUTED"
+        self.remove_pending(symbol, order_id)
+        self.add_position(position_id, pos_data)
 
-    async def _execute_exit(
+        event = "OPEN_LONG" if ptype == "LONG" else "OPEN_SHORT"
+        print(
+            f"🎯 {event}: {symbol} × {quantity} @ ₹{fill_price} "
+            f"(LTP ₹{market_price}) | {user_name}"
+        )
+
+        await self._log_and_broadcast(
+            {
+                "orderId": order_id,
+                "positionId": position_id,
+                "userId": uid,
+                "userName": user_name,
+                "symbol": symbol,
+                "positionType": ptype,
+                "event": event,
+                "quantity": quantity,
+                "price": fill_price,
+                "pnl": None,
+                "newBalance": new_balance,
+            }
+        )
+
+    async def _check_position_exits(self, position: dict, price: float):
+        if position.get("status") != "OPEN":
+            return
+
+        ptype = position.get("positionType")
+        entry = float(position.get("entryPrice", 0))
+        target = float(position.get("targetPrice", 0))
+        stop = float(position.get("stopLoss", 0))
+        qty = int(position.get("quantity", 0))
+
+        reason = None
+        exit_price = price
+
+        if ptype == "LONG":
+            if price >= target:
+                reason, exit_price = "TARGET_HIT", target
+            elif price <= stop:
+                reason, exit_price = "STOPLOSS_HIT", stop
+        else:  # SHORT
+            if price <= target:
+                reason, exit_price = "TARGET_HIT", target
+            elif price >= stop:
+                reason, exit_price = "STOPLOSS_HIT", stop
+            # Collateral wiped: loss >= entry * qty  =>  price >= 2 * entry
+            elif price >= entry * 2:
+                reason, exit_price = "LIQUIDATED", price
+
+        if reason:
+            await self.close_position(
+                position_id=position["id"],
+                quantity=qty,
+                exit_price=exit_price,
+                reason=reason,
+                position=position,
+            )
+
+    async def close_position(
         self,
-        order_id: str,
-        order: dict,
-        price: float,
-        event: str,
+        position_id: str,
+        quantity: int,
         exit_price: float,
-    ):
+        reason: str,
+        position: Optional[dict] = None,
+    ) -> dict:
         """
-        Target or stop-loss triggered. Actions:
-        1. Calculate P&L
-        2. Credit entryPrice × quantity + pnl back to user's balance
-        3. Update order status and pnl in Firestore
-        4. Write to globalLog
-        5. Remove from in-memory cache
-        6. Broadcast to frontends
+        Close full or partial position at exit_price.
+        Returns updated accounting snapshot.
         """
-        uid = order["userId"]
-        user_name = order["userName"]
-        symbol = order["symbol"]
-        side = order["side"]
-        quantity = order["quantity"]
-        entry_price = order["entryPrice"]
-        now = datetime.now(timezone.utc)
+        if position is None:
+            doc = db.collection("positions").document(position_id).get()
+            if not doc.exists:
+                raise ValueError("Position not found")
+            position = {**doc.to_dict(), "id": doc.id}
 
-        # ── 1. Calculate P&L ──
-        if side == "BUY":
-            pnl = (exit_price - entry_price) * quantity
-        else:  # SELL
-            pnl = (entry_price - exit_price) * quantity
+        if position.get("status") != "OPEN":
+            raise ValueError("Position is not open")
 
-        pnl = round(pnl, 2)
+        open_qty = int(position["quantity"])
+        if quantity < 1 or quantity > open_qty:
+            raise ValueError(f"Invalid quantity (open: {open_qty})")
 
-        # Credit back: original cost + profit (or minus loss)
-        credit = (entry_price * quantity) + pnl
+        uid = position["userId"]
+        user_name = position["userName"]
+        symbol = position["symbol"]
+        ptype = position["positionType"]
+        entry = float(position["entryPrice"])
+        now = _now()
+        pnl = unrealized_pnl(ptype, entry, exit_price, quantity)
+
+        # Cash return:
+        # LONG:  credit exit proceeds
+        # SHORT: return collateral for closed qty + pnl
+        #        collateral was entry*qty; pnl = (entry-exit)*qty
+        #        credit = entry*qty + pnl = (2*entry - exit)*qty
+        if ptype == "LONG":
+            credit = round(exit_price * quantity, 2)
+        else:
+            credit = round((entry * quantity) + pnl, 2)
+
+        user_ref = db.collection("users").document(uid)
+        user_doc = user_ref.get()
+        if not user_doc.exists:
+            raise ValueError("User not found")
+
+        balance = float(user_doc.to_dict().get("balance", 0))
+        new_balance = round(balance + credit, 2)
+        user_ref.update({"balance": new_balance})
+
+        remaining = open_qty - quantity
+        pos_ref = db.collection("positions").document(position_id)
+
+        if remaining == 0:
+            pos_ref.update({
+                "quantity": 0,
+                "status": "CLOSED",
+                "closedAt": now,
+                "realizedPnl": round(
+                    float(position.get("realizedPnl") or 0) + pnl, 2
+                ),
+            })
+            self.remove_position(symbol, position_id)
+            position["status"] = "CLOSED"
+            position["quantity"] = 0
+        else:
+            new_realized = round(float(position.get("realizedPnl") or 0) + pnl, 2)
+            pos_ref.update({"quantity": remaining, "realizedPnl": new_realized})
+            position["quantity"] = remaining
+            position["realizedPnl"] = new_realized
+            # refresh cache entry
+            for i, p in enumerate(self._positions.get(symbol, [])):
+                if p.get("id") == position_id:
+                    self._positions[symbol][i] = position
+                    break
 
         emoji = "🟢" if pnl >= 0 else "🔴"
-        print(f"{emoji} {event}: {side} {symbol} × {quantity} | "
-              f"Entry: ₹{entry_price} → Exit: ₹{exit_price} | "
-              f"P&L: ₹{pnl:+,.2f} | User: {user_name}")
+        print(
+            f"{emoji} {reason}: {ptype} {symbol} × {quantity} | "
+            f"₹{entry} → ₹{exit_price} | P&L ₹{pnl:+,.2f} | {user_name}"
+        )
 
-        # ── 2. Credit balance ──
-        user_ref = db.collection("users").document(uid)
-        user_doc = user_ref.get()
+        await self._log_and_broadcast(
+            {
+                "orderId": None,
+                "positionId": position_id,
+                "userId": uid,
+                "userName": user_name,
+                "symbol": symbol,
+                "positionType": ptype,
+                "event": reason,
+                "quantity": quantity,
+                "price": exit_price,
+                "pnl": pnl,
+                "newBalance": new_balance,
+            }
+        )
 
-        if not user_doc.exists:
-            print(f"⚠️  User {uid} not found, skipping exit execution.")
-            return
-
-        current_balance = user_doc.to_dict().get("balance", 0)
-        new_balance = round(current_balance + credit, 2)
-        user_ref.update({"balance": new_balance})
-
-        # ── 3. Update order in Firestore ──
-        db.collection("orders").document(order_id).update({
-            "status": event,
-            "executedAt": now,
+        return {
+            "positionId": position_id,
+            "quantityClosed": quantity,
+            "remaining": remaining,
+            "exitPrice": exit_price,
             "pnl": pnl,
+            "newBalance": new_balance,
+            "reason": reason,
+        }
+
+    async def _cancel_order(self, order: dict, reason: str = ""):
+        order_id = order["id"]
+        symbol = order["symbol"]
+        now = _now()
+        db.collection("orders").document(order_id).update({
+            "status": "CANCELED",
+            "canceledAt": now,
+            "cancelReason": reason,
+        })
+        self.remove_pending(symbol, order_id)
+        print(f"🚫 Canceled order {order_id}: {reason}")
+
+        await manager.broadcast({
+            "type": "TRADE_EVENT",
+            "event": "ORDER_CANCELED",
+            "orderId": order_id,
+            "userId": order.get("userId"),
+            "userName": order.get("userName"),
+            "symbol": symbol,
+            "reason": reason,
+            "timestamp": now.isoformat(),
         })
 
-        # ── 4. Remove from cache (order is fully settled) ──
-        self._remove_order(symbol, order_id)
-
-        # ── 5. Write to globalLog ──
+    async def _log_and_broadcast(self, payload: dict):
+        now = _now()
         log_entry = {
-            "orderId": order_id,
-            "userId": uid,
-            "userName": user_name,
-            "symbol": symbol,
-            "side": side,
-            "event": event,
-            "price": exit_price,
-            "pnl": pnl,
+            "orderId": payload.get("orderId"),
+            "positionId": payload.get("positionId"),
+            "userId": payload["userId"],
+            "userName": payload["userName"],
+            "symbol": payload["symbol"],
+            "positionType": payload.get("positionType"),
+            "event": payload["event"],
+            "quantity": payload.get("quantity"),
+            "price": payload["price"],
+            "pnl": payload.get("pnl"),
             "timestamp": now,
         }
         db.collection("globalLog").add(log_entry)
 
-        # ── 6. Broadcast to all connected frontends ──
         await manager.broadcast({
             "type": "TRADE_EVENT",
-            "event": event,
-            "orderId": order_id,
-            "userId": uid,
-            "userName": user_name,
-            "symbol": symbol,
-            "side": side,
-            "quantity": quantity,
-            "entryPrice": entry_price,
-            "exitPrice": exit_price,
-            "price": exit_price,
-            "newBalance": new_balance,
-            "pnl": pnl,
+            **payload,
             "timestamp": now.isoformat(),
         })
-
-    # ───────────────────────────────────────────────────────────────────
-    # UTILITY
-    # ───────────────────────────────────────────────────────────────────
 
     @property
     def active_order_count(self) -> int:
-        """Total number of active orders across all symbols."""
-        return sum(len(orders) for orders in self._orders.values())
+        return sum(len(v) for v in self._pending.values()) + sum(
+            len(v) for v in self._positions.values()
+        )
 
     @property
     def tracked_symbols(self) -> set[str]:
-        """Set of symbols currently being tracked."""
-        return set(self._orders.keys())
+        return set(self._pending.keys()) | set(self._positions.keys())
 
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Singleton instance — shared across the app
-# ═══════════════════════════════════════════════════════════════════════════
 
 engine = MatchingEngine()

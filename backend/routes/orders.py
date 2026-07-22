@@ -1,221 +1,531 @@
 """
-Order Routes — REST Endpoints for Trading
-===========================================
-Endpoints:
-  POST /api/orders       → Place a new immutable order
-  GET  /api/orders       → List current user's orders
-  GET  /api/balance      → Get current user's balance & profile
-  GET  /api/global-log   → Get the global trade feed (all players)
-
-Key design decisions:
-  1. Orders are IMMUTABLE — once written, they cannot be edited or deleted.
-  2. Balance check is a soft validation at placement time. The actual
-     deduction happens in the Matching Engine (Step 8) when entry is hit.
-  3. All endpoints require a valid Firebase ID token.
+Trading API — open/close/cancel, portfolio, watchlist, leaderboard, chart.
 """
+
+from datetime import datetime, timezone
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from google.cloud.firestore_v1 import FieldFilter
-from datetime import datetime, timezone
 
 from config import db
 from auth import get_current_user
 from market_data import yahoo_client
-from engine import engine
+from engine import engine, unrealized_pnl
 from models import (
     PlaceOrderRequest,
+    ClosePositionRequest,
+    WatchlistRequest,
     OrderResponse,
+    PositionResponse,
+    PortfolioSummary,
     BalanceResponse,
     TradeLogEntry,
+    LeaderboardEntry,
+    ChartResponse,
+    ChartBar,
     OrderStatus,
+    OrderAction,
+    PositionType,
+    PositionStatus,
 )
 
 router = APIRouter(prefix="/api", tags=["trading"])
 
+INITIAL_BALANCE = 100_000
 
-# ---------------------------------------------------------------------------
-# POST /api/orders — Place a new order
-# ---------------------------------------------------------------------------
-# This is the most critical endpoint. It:
-#   1. Verifies the user is authenticated
-#   2. Validates the request body via Pydantic
-#   3. Checks the user's balance
-#   4. Validates price logic (target vs stop-loss vs entry)
-#   5. Writes the order to Firestore
-#   6. Returns the created order
-# ---------------------------------------------------------------------------
+
+def _live_price(symbol: str) -> Optional[float]:
+    # A silent/disconnected Yahoo stream must not leave portfolio valuation
+    # pinned to its final tick forever. Fresh ticks are preferred; after three
+    # seconds, fall back to a new REST quote.
+    cached = engine.last_price(symbol, max_age=3)
+    if cached:
+        return cached
+    try:
+        import yfinance as yf
+
+        price = getattr(yf.Ticker(symbol).fast_info, "last_price", None)
+        if price and price > 0:
+            price = float(price)
+            engine.record_price(symbol, price)
+            return price
+    except Exception:
+        pass
+    return None
+
+
+def _enrich_position(doc_id: str, data: dict) -> PositionResponse:
+    symbol = data["symbol"]
+    entry = float(data["entryPrice"])
+    qty = int(data["quantity"])
+    ptype = data["positionType"]
+    price = _live_price(symbol) if data.get("status") == "OPEN" else None
+    pnl = None
+    pnl_pct = None
+    mv = None
+    if price and qty > 0:
+        pnl = unrealized_pnl(ptype, entry, price, qty)
+        cost = entry * qty
+        pnl_pct = round((pnl / cost) * 100, 2) if cost else 0.0
+        mv = round(price * qty, 2)
+
+    clean = {k: v for k, v in data.items() if k != "id"}
+    return PositionResponse(
+        id=doc_id,
+        currentPrice=price,
+        pnl=pnl,
+        pnlPercent=pnl_pct,
+        marketValue=mv,
+        **clean,
+    )
+
+
+def _order_response(doc_id: str, data: dict) -> OrderResponse:
+    clean = {k: v for k, v in data.items() if k != "id"}
+    # Drop non-schema fields
+    clean.pop("cancelReason", None)
+    return OrderResponse(id=doc_id, **clean)
+
+
+# ── Place open order ─────────────────────────────────────────────────────
 
 @router.post("/orders", response_model=OrderResponse, status_code=201)
 async def place_order(
-    order: PlaceOrderRequest,
+    body: PlaceOrderRequest,
     user: dict = Depends(get_current_user),
 ):
     uid = user["uid"]
-
-    # ── 1. Fetch user profile from Firestore ──
     user_doc = db.collection("users").document(uid).get()
     if not user_doc.exists:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User profile not found. Complete registration first.",
-        )
+        raise HTTPException(404, "User profile not found. Complete registration first.")
 
     user_data = user_doc.to_dict()
-    balance = user_data.get("balance", 0)
+    balance = float(user_data.get("balance", 0))
     user_name = user_data.get("name", "Unknown")
+    symbol = body.symbol.upper().strip()
+    notional = body.entryPrice * body.quantity
 
-    # ── 2. Validate price logic ──
-    # For a BUY order:
-    #   - Target should be ABOVE entry (you buy low, sell high)
-    #   - Stop-loss should be BELOW entry (cut loss if it drops)
-    # For a SELL (short) order:
-    #   - Target should be BELOW entry (you sell high, buy low)
-    #   - Stop-loss should be ABOVE entry (cut loss if it rises)
-
-    if order.side == "BUY":
-        if order.targetPrice <= order.entryPrice:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="BUY order: Target price must be above entry price.",
-            )
-        if order.stopLoss >= order.entryPrice:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="BUY order: Stop-loss must be below entry price.",
-            )
-    else:  # SELL
-        if order.targetPrice >= order.entryPrice:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="SELL order: Target price must be below entry price.",
-            )
-        if order.stopLoss <= order.entryPrice:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="SELL order: Stop-loss must be above entry price.",
-            )
-
-    # ── 3. Soft balance check ──
-    # The order's maximum risk is entry_price * quantity.
-    # We check if the user can AFFORD to enter this position.
-    required_amount = order.entryPrice * order.quantity
-    if required_amount > balance:
+    if notional > balance:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Insufficient balance. Required: ₹{required_amount:,.2f}, "
-                   f"Available: ₹{balance:,.2f}",
+            400,
+            f"Insufficient cash. Need ₹{notional:,.2f}, available ₹{balance:,.2f}",
         )
 
-    # ── 4. Write order to Firestore ──
     now = datetime.now(timezone.utc)
     order_data = {
         "userId": uid,
         "userName": user_name,
-        "symbol": order.symbol.upper(),
-        "side": order.side.value,
-        "quantity": order.quantity,
-        "entryPrice": order.entryPrice,
-        "targetPrice": order.targetPrice,
-        "stopLoss": order.stopLoss,
+        "symbol": symbol,
+        "action": OrderAction.OPEN.value,
+        "positionType": body.positionType.value,
+        "quantity": body.quantity,
+        "limitPrice": body.entryPrice,
+        "targetPrice": body.targetPrice,
+        "stopLoss": body.stopLoss,
         "status": OrderStatus.PENDING.value,
+        "positionId": None,
+        "filledPrice": None,
         "createdAt": now,
         "executedAt": None,
-        "pnl": None,
+        "canceledAt": None,
     }
 
-    # add() auto-generates a unique document ID
-    doc_ref = db.collection("orders").add(order_data)
+    _, doc_ref = db.collection("orders").add(order_data)
+    order_id = doc_ref.id
 
-    # doc_ref is a tuple: (timestamp, document_reference)
-    order_id = doc_ref[1].id
+    await yahoo_client.add_symbol(symbol)
+    engine.add_pending_order(order_id, order_data)
 
-    # ── 5. Notify Yahoo client to subscribe to this symbol ──
-    # If this is a new symbol we weren't tracking, the Yahoo WS
-    # will add it to the subscription in real-time.
-    await yahoo_client.add_symbol(order.symbol.upper())
+    # Immediate fill if market already through limit
+    price = _live_price(symbol)
+    if price:
+        await engine.on_tick({"symbol": symbol, "price": price})
 
-    # ── 6. Add to engine's in-memory cache for immediate matching ──
-    engine.add_order(order_id, order_data)
-
-    return OrderResponse(
-        id=order_id,
-        **order_data,
-    )
+    fresh = db.collection("orders").document(order_id).get().to_dict() or order_data
+    return _order_response(order_id, fresh)
 
 
-# ---------------------------------------------------------------------------
-# GET /api/orders — List current user's orders
-# ---------------------------------------------------------------------------
-# Returns all orders for the authenticated user, newest first.
-# This lets the user see their pending, active, and completed orders.
-# ---------------------------------------------------------------------------
+# ── Cancel pending order ─────────────────────────────────────────────────
 
-@router.get("/orders", response_model=list[OrderResponse])
-async def get_user_orders(
+@router.post("/orders/{order_id}/cancel", response_model=OrderResponse)
+async def cancel_order(order_id: str, user: dict = Depends(get_current_user)):
+    uid = user["uid"]
+    doc = db.collection("orders").document(order_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "Order not found")
+
+    data = doc.to_dict()
+    if data.get("userId") != uid:
+        raise HTTPException(403, "Not your order")
+    if data.get("status") != OrderStatus.PENDING.value:
+        raise HTTPException(400, "Only pending orders can be canceled")
+
+    now = datetime.now(timezone.utc)
+    db.collection("orders").document(order_id).update({
+        "status": OrderStatus.CANCELED.value,
+        "canceledAt": now,
+        "cancelReason": "User canceled",
+    })
+    engine.remove_pending(data["symbol"], order_id)
+
+    data["status"] = OrderStatus.CANCELED.value
+    data["canceledAt"] = now
+    return _order_response(order_id, data)
+
+
+# ── Close position (market) ──────────────────────────────────────────────
+
+@router.post("/positions/{position_id}/close")
+async def close_position(
+    position_id: str,
+    body: ClosePositionRequest,
     user: dict = Depends(get_current_user),
 ):
     uid = user["uid"]
+    doc = db.collection("positions").document(position_id).get()
+    if not doc.exists:
+        raise HTTPException(404, "Position not found")
 
-    orders_ref = (
-        db.collection("orders")
-        .where(filter=FieldFilter("userId", "==", uid))
-        .order_by("createdAt", direction="DESCENDING")
-        .limit(50)
-    )
+    data = doc.to_dict()
+    if data.get("userId") != uid:
+        raise HTTPException(403, "Not your position")
+    if data.get("status") != PositionStatus.OPEN.value:
+        raise HTTPException(400, "Position is not open")
 
-    orders = []
-    for doc in orders_ref.stream():
-        data = doc.to_dict()
-        orders.append(OrderResponse(id=doc.id, **data))
+    qty = body.quantity or int(data["quantity"])
+    price = _live_price(data["symbol"])
+    if not price:
+        raise HTTPException(400, "No live price available — try again")
 
-    return orders
+    try:
+        result = await engine.close_position(
+            position_id=position_id,
+            quantity=qty,
+            exit_price=price,
+            reason="MANUAL_EXIT",
+            position={**data, "id": position_id},
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    return result
 
 
-# ---------------------------------------------------------------------------
-# GET /api/balance — Get current user's balance & profile
-# ---------------------------------------------------------------------------
+# ── Portfolio ────────────────────────────────────────────────────────────
 
-@router.get("/balance", response_model=BalanceResponse)
-async def get_balance(
-    user: dict = Depends(get_current_user),
-):
+@router.get("/portfolio", response_model=PortfolioSummary)
+async def get_portfolio(user: dict = Depends(get_current_user)):
     uid = user["uid"]
-
     user_doc = db.collection("users").document(uid).get()
     if not user_doc.exists:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User profile not found.",
-        )
+        raise HTTPException(404, "User profile not found")
 
+    user_data = user_doc.to_dict()
+    cash = float(user_data.get("balance", 0))
+
+    positions = []
+    open_pnl = 0.0
+    long_exp = 0.0
+    short_exp = 0.0
+
+    for doc in (
+        db.collection("positions")
+        .where(filter=FieldFilter("userId", "==", uid))
+        .stream()
+    ):
+        raw = doc.to_dict()
+        if raw.get("status") != "OPEN":
+            continue
+        pos = _enrich_position(doc.id, raw)
+        positions.append(pos)
+        if pos.pnl is not None:
+            open_pnl += pos.pnl
+        notional = pos.entryPrice * pos.quantity
+        if pos.positionType == PositionType.LONG:
+            long_exp += pos.marketValue or notional
+        else:
+            short_exp += notional
+
+    pending = []
+    for doc in (
+        db.collection("orders")
+        .where(filter=FieldFilter("userId", "==", uid))
+        .stream()
+    ):
+        raw = doc.to_dict()
+        if raw.get("status") != "PENDING":
+            continue
+        pending.append(_order_response(doc.id, raw))
+
+    # Net worth = cash + long MV + short residual equity (collateral + uPnL)
+    nw = cash
+    for pos in positions:
+        price = pos.currentPrice or pos.entryPrice
+        if pos.positionType == PositionType.LONG:
+            nw += price * pos.quantity
+        else:
+            # collateral returned mark-to-market: entry*qty + (entry-price)*qty
+            nw += (2 * pos.entryPrice - price) * pos.quantity
+
+    return PortfolioSummary(
+        uid=uid,
+        name=user_data.get("name", "Unknown"),
+        cashBalance=round(cash, 2),
+        netWorth=round(nw, 2),
+        openPnl=round(open_pnl, 2),
+        longExposure=round(long_exp, 2),
+        shortExposure=round(short_exp, 2),
+        positions=positions,
+        pendingOrders=pending,
+    )
+
+
+@router.get("/balance", response_model=BalanceResponse)
+async def get_balance(user: dict = Depends(get_current_user)):
+    uid = user["uid"]
+    user_doc = db.collection("users").document(uid).get()
+    if not user_doc.exists:
+        raise HTTPException(404, "User profile not found")
     data = user_doc.to_dict()
     return BalanceResponse(
         uid=uid,
         name=data.get("name", "Unknown"),
-        balance=data.get("balance", 0),
+        balance=float(data.get("balance", 0)),
+        watchlist=list(data.get("watchlist") or []),
     )
 
 
-# ---------------------------------------------------------------------------
-# GET /api/global-log — Global trade feed (all players)
-# ---------------------------------------------------------------------------
-# This powers the "live scoreboard" on the dashboard.
-# Returns the most recent executed trades across ALL players.
-# ---------------------------------------------------------------------------
+@router.get("/orders", response_model=list[OrderResponse])
+async def list_orders(user: dict = Depends(get_current_user)):
+    uid = user["uid"]
+    orders = []
+    for doc in (
+        db.collection("orders")
+        .where(filter=FieldFilter("userId", "==", uid))
+        .stream()
+    ):
+        orders.append(_order_response(doc.id, doc.to_dict()))
+    orders.sort(
+        key=lambda o: o.createdAt or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
+    return orders[:100]
+
+
+@router.get("/positions", response_model=list[PositionResponse])
+async def list_positions(user: dict = Depends(get_current_user)):
+    uid = user["uid"]
+    out = []
+    for doc in (
+        db.collection("positions")
+        .where(filter=FieldFilter("userId", "==", uid))
+        .stream()
+    ):
+        out.append(_enrich_position(doc.id, doc.to_dict()))
+    out.sort(
+        key=lambda p: p.openedAt or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
+    return out
+
+
+# ── Watchlist (private) ──────────────────────────────────────────────────
+
+@router.get("/watchlist")
+async def get_watchlist(user: dict = Depends(get_current_user)):
+    uid = user["uid"]
+    doc = db.collection("users").document(uid).get()
+    if not doc.exists:
+        raise HTTPException(404, "User not found")
+    symbols = list(doc.to_dict().get("watchlist") or [])
+    items = []
+    for sym in symbols:
+        price = _live_price(sym)
+        items.append({"symbol": sym, "price": price})
+    return items
+
+
+@router.post("/watchlist")
+async def add_watchlist(body: WatchlistRequest, user: dict = Depends(get_current_user)):
+    uid = user["uid"]
+    symbol = body.symbol.upper().strip()
+    ref = db.collection("users").document(uid)
+    doc = ref.get()
+    if not doc.exists:
+        raise HTTPException(404, "User not found")
+    wl = list(doc.to_dict().get("watchlist") or [])
+    if symbol not in wl:
+        wl.append(symbol)
+        ref.update({"watchlist": wl})
+    return {"watchlist": wl}
+
+
+@router.delete("/watchlist/{symbol}")
+async def remove_watchlist(symbol: str, user: dict = Depends(get_current_user)):
+    uid = user["uid"]
+    symbol = symbol.upper().strip()
+    ref = db.collection("users").document(uid)
+    doc = ref.get()
+    if not doc.exists:
+        raise HTTPException(404, "User not found")
+    wl = [s for s in (doc.to_dict().get("watchlist") or []) if s != symbol]
+    ref.update({"watchlist": wl})
+    return {"watchlist": wl}
+
+
+# ── Global log + leaderboard ─────────────────────────────────────────────
 
 @router.get("/global-log", response_model=list[TradeLogEntry])
 async def get_global_log():
-    # This endpoint is PUBLIC — no auth required.
-    # Anyone can see the global trade feed (it's a scoreboard).
-    log_ref = (
+    entries = []
+    for doc in (
         db.collection("globalLog")
         .order_by("timestamp", direction="DESCENDING")
-        .limit(50)
-    )
-
-    entries = []
-    for doc in log_ref.stream():
+        .limit(80)
+        .stream()
+    ):
         data = doc.to_dict()
         entries.append(TradeLogEntry(id=doc.id, **data))
-
     return entries
+
+
+@router.get("/leaderboard", response_model=list[LeaderboardEntry])
+async def get_leaderboard():
+    rows = []
+    for user_doc in db.collection("users").stream():
+        uid = user_doc.id
+        udata = user_doc.to_dict()
+        cash = float(udata.get("balance", 0))
+        positions = []
+        open_pnl = 0.0
+        nw = cash
+
+        for pdoc in (
+            db.collection("positions")
+            .where(filter=FieldFilter("userId", "==", uid))
+            .stream()
+        ):
+            raw = pdoc.to_dict()
+            if raw.get("status") != "OPEN":
+                continue
+            pos = _enrich_position(pdoc.id, raw)
+            positions.append(pos)
+            if pos.pnl is not None:
+                open_pnl += pos.pnl
+            price = pos.currentPrice or pos.entryPrice
+            if pos.positionType == PositionType.LONG:
+                nw += price * pos.quantity
+            else:
+                nw += (2 * pos.entryPrice - price) * pos.quantity
+
+        rows.append({
+            "uid": uid,
+            "name": udata.get("name", "Unknown"),
+            "netWorth": round(nw, 2),
+            "cashBalance": round(cash, 2),
+            "openPnl": round(open_pnl, 2),
+            "positions": positions,
+        })
+
+    rows.sort(key=lambda r: r["netWorth"], reverse=True)
+    return [
+        LeaderboardEntry(rank=i + 1, **row) for i, row in enumerate(rows[:50])
+    ]
+
+
+# ── Price + chart ────────────────────────────────────────────────────────
+
+@router.get("/price/{symbol}")
+async def get_stock_price(symbol: str):
+    import yfinance as yf
+
+    symbol = symbol.upper().strip()
+    try:
+        # A price lookup also opts the symbol into the real-time Yahoo stream,
+        # allowing the trade ticket to keep moving after its initial REST quote.
+        await yahoo_client.add_symbol(symbol)
+        ticker = yf.Ticker(symbol)
+        info = ticker.fast_info
+        price = getattr(info, "last_price", None)
+        if price is None or price <= 0:
+            raise HTTPException(404, f"No price data for {symbol}")
+        quote = {
+            "symbol": symbol,
+            "price": round(float(price), 2),
+            "dayHigh": round(float(getattr(info, "day_high", 0) or 0), 2),
+            "dayLow": round(float(getattr(info, "day_low", 0) or 0), 2),
+            "previousClose": round(
+                float(getattr(info, "previous_close", 0) or 0), 2
+            ),
+        }
+        # REST quotes use the same engine/browser path as Yahoo stream ticks.
+        # This keeps portfolio P&L synchronized even if the upstream WS is quiet.
+        await engine.on_tick({
+            "symbol": symbol,
+            "price": quote["price"],
+            "dayHigh": quote["dayHigh"],
+            "dayLow": quote["dayLow"],
+        })
+        return quote
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(400, f"Failed to fetch price: {e}")
+
+
+@router.get("/chart/{symbol}", response_model=ChartResponse)
+async def get_chart(symbol: str, range: str = "5d", interval: str = "15m"):
+    import yfinance as yf
+
+    symbol = symbol.upper()
+    try:
+        ticker = yf.Ticker(symbol)
+        hist = ticker.history(period=range, interval=interval)
+        if hist is None or hist.empty:
+            raise HTTPException(404, f"No chart data for {symbol}")
+
+        bars = []
+        for ts, row in hist.iterrows():
+            bars.append(
+                ChartBar(
+                    time=ts.isoformat(),
+                    open=round(float(row["Open"]), 2),
+                    high=round(float(row["High"]), 2),
+                    low=round(float(row["Low"]), 2),
+                    close=round(float(row["Close"]), 2),
+                    volume=float(row.get("Volume") or 0),
+                )
+            )
+        return ChartResponse(symbol=symbol, interval=interval, bars=bars)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(400, f"Chart fetch failed: {e}")
+
+
+# ── Wipe / reset game ────────────────────────────────────────────────────
+
+@router.post("/admin/reset-game")
+async def reset_game(user: dict = Depends(get_current_user)):
+    """
+    Wipe orders, positions, globalLog and reset all balances.
+    Authenticated call — use carefully in multiplayer.
+    """
+    deleted = {"orders": 0, "positions": 0, "globalLog": 0, "usersReset": 0}
+
+    for name in ("orders", "positions", "globalLog"):
+        refs = list(db.collection(name).stream())
+        for doc in refs:
+            doc.reference.delete()
+            deleted[name if name != "globalLog" else "globalLog"] += 1
+
+    for doc in db.collection("users").stream():
+        doc.reference.update({
+            "balance": INITIAL_BALANCE,
+            "watchlist": [],
+        })
+        deleted["usersReset"] += 1
+
+    engine.load_from_firestore()
+    return {"ok": True, "deleted": deleted, "resetBy": user.get("uid")}

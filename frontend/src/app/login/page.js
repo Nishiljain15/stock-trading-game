@@ -1,38 +1,39 @@
 /**
- * Login Page — Phone OTP Authentication
- * =======================================
- * Two-phase flow:
- *   Phase 1: User enters phone number → Firebase sends SMS
- *   Phase 2: User enters 6-digit OTP → Firebase verifies → redirect to home
+ * Login Page — Google Sign-In
+ * =============================
+ * Simple one-click Google login using Firebase Auth.
  *
- * Firebase requires a reCAPTCHA verifier for phone auth (prevents abuse).
- * We use "invisible" mode so the user never sees a CAPTCHA challenge.
+ * Flow:
+ *   1. User clicks "Sign in with Google"
+ *   2. Firebase opens Google's OAuth popup
+ *   3. User selects their Google account
+ *   4. Firebase returns the authenticated user (with uid)
+ *   5. onAuthStateChanged in AuthContext picks it up
+ *   6. Redirect to dashboard (AuthContext checks for name)
  *
- * If the user is already logged in, we redirect them to "/" immediately.
+ * Why Google instead of Phone OTP?
+ *   - No SMS costs or daily OTP limits
+ *   - Faster UX (one click vs two steps)
+ *   - Works on all devices without phone number
+ *   - Backend doesn't care — verify_id_token works for any auth method
  */
 
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { RecaptchaVerifier, signInWithPhoneNumber } from "firebase/auth";
+import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+
+const googleProvider = new GoogleAuthProvider();
 
 export default function LoginPage() {
   const router = useRouter();
   const { user, loading } = useAuth();
 
-  // Form state
-  const [phone, setPhone] = useState("");
-  const [otp, setOtp] = useState("");
-  const [step, setStep] = useState("phone"); // "phone" | "otp"
   const [error, setError] = useState("");
-  const [sending, setSending] = useState(false);
-
-  // Store the confirmation result from Firebase
-  const confirmationRef = useRef(null);
-  const recaptchaRef = useRef(null);
+  const [signing, setSigning] = useState(false);
 
   // Redirect if already logged in
   useEffect(() => {
@@ -42,94 +43,31 @@ export default function LoginPage() {
   }, [user, loading, router]);
 
   /**
-   * Initialize invisible reCAPTCHA verifier.
-   * Must be called before signInWithPhoneNumber.
+   * Trigger Google Sign-In popup.
+   * Firebase handles the entire OAuth flow — we just call signInWithPopup.
    */
-  const setupRecaptcha = () => {
-    if (recaptchaRef.current) return; // Already initialized
-
-    recaptchaRef.current = new RecaptchaVerifier(auth, "recaptcha-container", {
-      size: "invisible",
-      callback: () => {
-        // reCAPTCHA solved — will proceed with phone auth
-      },
-    });
-  };
-
-  /**
-   * Phase 1: Send OTP to the entered phone number.
-   */
-  const handleSendOtp = async (e) => {
-    e.preventDefault();
+  const handleGoogleSignIn = async () => {
     setError("");
-
-    // Validate: must be a valid Indian phone number
-    const formatted = phone.startsWith("+") ? phone : `+91${phone}`;
-    if (formatted.length < 12) {
-      setError("Enter a valid 10-digit phone number");
-      return;
-    }
-
-    setSending(true);
+    setSigning(true);
 
     try {
-      setupRecaptcha();
-      const confirmation = await signInWithPhoneNumber(
-        auth,
-        formatted,
-        recaptchaRef.current
-      );
-      confirmationRef.current = confirmation;
-      setStep("otp");
-    } catch (err) {
-      console.error("OTP send error:", err);
-      if (err.code === "auth/too-many-requests") {
-        setError("Too many attempts. Please wait a few minutes.");
-      } else if (err.code === "auth/invalid-phone-number") {
-        setError("Invalid phone number format.");
-      } else {
-        setError("Failed to send OTP. Please try again.");
-      }
-      // Reset reCAPTCHA on error so it can be retried
-      if (recaptchaRef.current) {
-        recaptchaRef.current.clear();
-        recaptchaRef.current = null;
-      }
-    } finally {
-      setSending(false);
-    }
-  };
-
-  /**
-   * Phase 2: Verify the OTP code entered by the user.
-   */
-  const handleVerifyOtp = async (e) => {
-    e.preventDefault();
-    setError("");
-
-    if (otp.length !== 6) {
-      setError("Enter the 6-digit code from your SMS");
-      return;
-    }
-
-    setSending(true);
-
-    try {
-      await confirmationRef.current.confirm(otp);
-      // Success! onAuthStateChanged in AuthContext will handle the rest.
+      await signInWithPopup(auth, googleProvider);
+      // Success! onAuthStateChanged in AuthContext handles the rest.
       // The useEffect above will redirect to "/".
     } catch (err) {
-      console.error("OTP verify error:", err);
-      if (err.code === "auth/invalid-verification-code") {
-        setError("Incorrect code. Please check and try again.");
-      } else if (err.code === "auth/code-expired") {
-        setError("Code expired. Please request a new one.");
-        setStep("phone");
+      console.error("Google sign-in error:", err);
+
+      if (err.code === "auth/popup-closed-by-user") {
+        setError("Sign-in cancelled. Please try again.");
+      } else if (err.code === "auth/popup-blocked") {
+        setError("Popup blocked by browser. Please allow popups.");
+      } else if (err.code === "auth/api-key-not-valid.-please-pass-a-valid-api-key.") {
+        setError("Firebase API key is invalid. Check your config.");
       } else {
-        setError("Verification failed. Please try again.");
+        setError(err.message || "Sign-in failed. Please try again.");
       }
     } finally {
-      setSending(false);
+      setSigning(false);
     }
   };
 
@@ -165,113 +103,62 @@ export default function LoginPage() {
           </p>
         </div>
 
-        {/* Phone step */}
-        {step === "phone" && (
-          <form onSubmit={handleSendOtp} className="space-y-5">
-            <div>
-              <label
-                htmlFor="phone-input"
-                className="block text-sm font-medium text-muted mb-2"
-              >
-                Phone Number
-              </label>
-              <div className="flex gap-2">
-                <span className="input-field w-16 text-center text-muted flex items-center justify-center shrink-0">
-                  +91
-                </span>
-                <input
-                  id="phone-input"
-                  type="tel"
-                  maxLength={10}
-                  placeholder="9876543210"
-                  value={phone}
-                  onChange={(e) =>
-                    setPhone(e.target.value.replace(/\D/g, "").slice(0, 10))
-                  }
-                  className="input-field font-mono tracking-wider"
-                  autoFocus
-                  required
+        {/* Google Sign-In Button */}
+        <button
+          onClick={handleGoogleSignIn}
+          disabled={signing}
+          className="btn-glow w-full py-3.5 px-6 rounded-xl bg-white text-gray-800 font-semibold text-sm flex items-center justify-center gap-3 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+        >
+          {signing ? (
+            <span className="flex items-center gap-2">
+              <span className="w-5 h-5 border-2 border-gray-400 border-t-transparent rounded-full animate-spin" />
+              Signing in…
+            </span>
+          ) : (
+            <>
+              {/* Google "G" logo */}
+              <svg width="20" height="20" viewBox="0 0 24 24">
+                <path
+                  d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 0 1-2.2 3.32v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.1z"
+                  fill="#4285F4"
                 />
-              </div>
-            </div>
+                <path
+                  d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                  fill="#34A853"
+                />
+                <path
+                  d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+                  fill="#FBBC05"
+                />
+                <path
+                  d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+                  fill="#EA4335"
+                />
+              </svg>
+              Sign in with Google
+            </>
+          )}
+        </button>
 
-            <button
-              type="submit"
-              disabled={sending || phone.length < 10}
-              className="btn-glow w-full py-3 px-6 rounded-xl bg-accent-blue text-white font-semibold text-sm disabled:opacity-40 disabled:cursor-not-allowed disabled:transform-none transition-all"
-            >
-              {sending ? (
-                <span className="flex items-center justify-center gap-2">
-                  <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                  Sending OTP…
-                </span>
-              ) : (
-                "Send OTP"
-              )}
-            </button>
-          </form>
-        )}
+        {/* Divider */}
+        <div className="flex items-center gap-3 my-6">
+          <div className="flex-1 h-px bg-card-border" />
+          <span className="text-xs text-muted">secure login via Firebase</span>
+          <div className="flex-1 h-px bg-card-border" />
+        </div>
 
-        {/* OTP step */}
-        {step === "otp" && (
-          <form onSubmit={handleVerifyOtp} className="space-y-5">
-            <div>
-              <label
-                htmlFor="otp-input"
-                className="block text-sm font-medium text-muted mb-2"
-              >
-                Enter 6-digit OTP
-              </label>
-              <input
-                id="otp-input"
-                type="text"
-                maxLength={6}
-                placeholder="● ● ● ● ● ●"
-                value={otp}
-                onChange={(e) =>
-                  setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))
-                }
-                className="input-field text-center text-2xl font-mono tracking-[0.5em]"
-                autoFocus
-                required
-              />
-              <p className="text-xs text-muted mt-2">
-                Sent to +91{phone}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStep("phone");
-                    setOtp("");
-                    setError("");
-                    // Reset reCAPTCHA for retry
-                    if (recaptchaRef.current) {
-                      recaptchaRef.current.clear();
-                      recaptchaRef.current = null;
-                    }
-                  }}
-                  className="text-accent-blue ml-2 hover:underline"
-                >
-                  Change
-                </button>
-              </p>
-            </div>
-
-            <button
-              type="submit"
-              disabled={sending || otp.length < 6}
-              className="btn-glow w-full py-3 px-6 rounded-xl bg-accent-green text-black font-semibold text-sm disabled:opacity-40 disabled:cursor-not-allowed disabled:transform-none transition-all"
-            >
-              {sending ? (
-                <span className="flex items-center justify-center gap-2">
-                  <span className="w-4 h-4 border-2 border-black border-t-transparent rounded-full animate-spin" />
-                  Verifying…
-                </span>
-              ) : (
-                "Verify & Login"
-              )}
-            </button>
-          </form>
-        )}
+        {/* Info */}
+        <div className="text-center space-y-2">
+          <p className="text-xs text-muted">
+            🏦 Start with <span className="text-accent-green font-mono font-semibold">₹1,00,000</span> virtual money
+          </p>
+          <p className="text-xs text-muted">
+            📈 Trade NSE stocks with real-time prices
+          </p>
+          <p className="text-xs text-muted">
+            🏆 Compete on the live scoreboard
+          </p>
+        </div>
 
         {/* Error message */}
         {error && (
@@ -279,9 +166,6 @@ export default function LoginPage() {
             {error}
           </div>
         )}
-
-        {/* Invisible reCAPTCHA container — required by Firebase */}
-        <div id="recaptcha-container" />
       </div>
     </div>
   );

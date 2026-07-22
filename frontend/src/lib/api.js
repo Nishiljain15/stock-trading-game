@@ -1,62 +1,68 @@
 /**
- * API Helper — Authenticated REST calls + WebSocket
- * ====================================================
- * All communication with our FastAPI backend goes through here.
- *
- * Why a centralized API module?
- * 1. Every request needs the Firebase auth token in the header
- * 2. The base URL changes between dev and production
- * 3. Error handling is consistent across all calls
- *
- * The Firebase ID token is a JWT that expires every hour.
- * getIdToken() automatically refreshes it if needed.
+ * API Helper — Authenticated REST + WebSocket
  */
 
 import { auth } from "@/lib/firebase";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-const WS_BASE = API_BASE.replace("http", "ws");
+const DIRECT_BACKEND =
+  process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API_BASE =
+  typeof window !== "undefined" && !process.env.NEXT_PUBLIC_API_URL
+    ? ""
+    : DIRECT_BACKEND;
+const WS_BASE = DIRECT_BACKEND.replace(/^http/, "ws");
 
-/**
- * Get the current user's Firebase ID token.
- * This is the JWT we send in the Authorization header.
- * getIdToken(true) forces a refresh if the token is expired.
- */
-async function getAuthToken() {
+async function getAuthToken(forceRefresh = false) {
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
-  return user.getIdToken();
+  return user.getIdToken(forceRefresh);
 }
 
-/**
- * Make an authenticated API request to our FastAPI backend.
- */
-async function apiRequest(endpoint, options = {}) {
-  const token = await getAuthToken();
+async function apiRequest(endpoint, options = {}, _isRetry = false) {
+  const token = await getAuthToken(_isRetry);
 
-  const res = await fetch(`${API_BASE}${endpoint}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-      ...options.headers,
-    },
-  });
-
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({ detail: "Request failed" }));
-    throw new Error(error.detail || `HTTP ${res.status}`);
+  let res;
+  try {
+    res = await fetch(`${API_BASE}${endpoint}`, {
+      ...options,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        ...options.headers,
+      },
+    });
+  } catch {
+    throw new Error(
+      "Cannot reach the game server. Start the backend on port 8000, then refresh."
+    );
   }
 
+  // On 401, retry once with a force-refreshed token
+  if (res.status === 401 && !_isRetry) {
+    return apiRequest(endpoint, options, true);
+  }
+
+  if (!res.ok) {
+    const text = await res.text();
+    let message = `Request failed (HTTP ${res.status})`;
+    try {
+      const error = JSON.parse(text);
+      if (typeof error.detail === "string") message = error.detail;
+      else if (Array.isArray(error.detail))
+        message = error.detail.map((e) => e.msg || JSON.stringify(e)).join("; ");
+      else if (error.detail) message = JSON.stringify(error.detail);
+    } catch {
+      if (text?.trim()) message = text.trim().slice(0, 200);
+    }
+    throw new Error(message);
+  }
+
+  if (res.status === 204) return null;
   return res.json();
+
 }
 
-// ─── REST API Functions ────────────────────────────────────────────────
 
-/**
- * Place a new order.
- * @param {Object} orderData - { symbol, side, quantity, entryPrice, targetPrice, stopLoss }
- */
 export async function placeOrder(orderData) {
   return apiRequest("/api/orders", {
     method: "POST",
@@ -64,46 +70,88 @@ export async function placeOrder(orderData) {
   });
 }
 
-/**
- * Get the current user's balance and profile.
- */
+export async function cancelOrder(orderId) {
+  return apiRequest(`/api/orders/${orderId}/cancel`, { method: "POST" });
+}
+
+export async function closePosition(positionId, quantity = null) {
+  return apiRequest(`/api/positions/${positionId}/close`, {
+    method: "POST",
+    body: JSON.stringify({ quantity }),
+  });
+}
+
+export async function getPortfolio() {
+  return apiRequest("/api/portfolio");
+}
+
 export async function getBalance() {
   return apiRequest("/api/balance");
 }
 
-/**
- * Get the current user's orders (newest first).
- */
 export async function getOrders() {
   return apiRequest("/api/orders");
 }
 
-/**
- * Get the global trade log (public, but we send token for consistency).
- */
+export async function getPositions() {
+  return apiRequest("/api/positions");
+}
+
 export async function getGlobalLog() {
   return apiRequest("/api/global-log");
 }
 
-// ─── WebSocket Connection ──────────────────────────────────────────────
+export async function getLeaderboard() {
+  return apiRequest("/api/leaderboard");
+}
 
-/**
- * Connect to the backend's WebSocket for real-time trade events.
- * Returns the WebSocket instance so the caller can add event listeners.
- *
- * Usage:
- *   const ws = connectTradeWebSocket(
- *     (event) => console.log("Trade:", event),
- *     () => console.log("Connected"),
- *     () => console.log("Disconnected"),
- *   );
- *   // Later: ws.close();
- */
+export async function getWatchlist() {
+  return apiRequest("/api/watchlist");
+}
+
+export async function addWatchlist(symbol) {
+  return apiRequest("/api/watchlist", {
+    method: "POST",
+    body: JSON.stringify({ symbol }),
+  });
+}
+
+export async function removeWatchlist(symbol) {
+  return apiRequest(`/api/watchlist/${encodeURIComponent(symbol)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function resetGame() {
+  return apiRequest("/api/admin/reset-game", { method: "POST" });
+}
+
+export async function getStockPrice(symbol) {
+  const res = await fetch(
+    `${API_BASE}/api/price/${encodeURIComponent(symbol)}`
+  );
+  if (!res.ok) {
+    const error = await res.json().catch(() => ({ detail: "Price lookup failed" }));
+    throw new Error(error.detail || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function getChart(symbol, range = "5d", interval = "15m") {
+  const res = await fetch(
+    `${API_BASE}/api/chart/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}`
+  );
+  if (!res.ok) {
+    const error = await res.json().catch(() => ({ detail: "Chart failed" }));
+    throw new Error(error.detail || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
 export function connectTradeWebSocket(onMessage, onOpen, onClose) {
   const ws = new WebSocket(`${WS_BASE}/ws/trades`);
 
   ws.onopen = () => {
-    console.log("🔌 WebSocket connected to backend");
     if (onOpen) onOpen();
   };
 
@@ -117,7 +165,6 @@ export function connectTradeWebSocket(onMessage, onOpen, onClose) {
   };
 
   ws.onclose = () => {
-    console.log("🔌 WebSocket disconnected");
     if (onClose) onClose();
   };
 

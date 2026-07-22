@@ -1,185 +1,217 @@
 /**
- * Dashboard — Main Trading Terminal
- * ====================================
- * The home page that combines all components:
- *   - Header with live balance and user info
- *   - Order Form (left)
- *   - Order List (center)
- *   - Trade Log (right)
- *   - WebSocket connection for real-time updates
- *
- * Protected route — redirects to /login if not authenticated.
+ * Dashboard — brokerage-style trading terminal
  */
 
 "use client";
 
-import { useEffect, useState, useRef, useCallback } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
-import { getBalance, connectTradeWebSocket } from "@/lib/api";
+import {
+  getPortfolio,
+  connectTradeWebSocket,
+  resetGame,
+} from "@/lib/api";
 import NameModal from "@/components/NameModal";
-import OrderForm from "@/components/OrderForm";
-import OrderList from "@/components/OrderList";
+import TradeTicket from "@/components/TradeTicket";
+import PortfolioPanel from "@/components/PortfolioPanel";
+import WatchlistPanel from "@/components/WatchlistPanel";
+import LeaderboardPanel from "@/components/LeaderboardPanel";
 import TradeLog from "@/components/TradeLog";
+
+function fmt(n) {
+  return `₹${Number(n || 0).toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
 
 export default function HomePage() {
   const router = useRouter();
   const { user, profile, loading, needsName, logout } = useAuth();
 
-  // Live balance (updated via REST + WebSocket)
-  const [balance, setBalance] = useState(null);
-
-  // Trigger to refresh the order list
-  const [orderRefresh, setOrderRefresh] = useState(0);
-
-  // WebSocket trade events (passed to TradeLog)
+  const [portfolio, setPortfolio] = useState(null);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [wsEvents, setWsEvents] = useState([]);
-
-  // WebSocket connection status
   const [wsConnected, setWsConnected] = useState(false);
+  const [livePrices, setLivePrices] = useState({});
+  const [resetting, setResetting] = useState(false);
   const wsRef = useRef(null);
   const reconnectTimeoutRef = useRef(null);
 
-  // Redirect to login if not authenticated
   useEffect(() => {
-    if (!loading && !user) {
-      router.push("/login");
-    }
+    if (!loading && !user) router.push("/login");
   }, [user, loading, router]);
 
-  // Fetch balance on mount and when profile changes
-  useEffect(() => {
-    if (user && profile) {
-      fetchBalance();
-    }
-  }, [user, profile]);
-
-  const fetchBalance = async () => {
+  const refresh = useCallback(async (refreshDependents = true) => {
     try {
-      const data = await getBalance();
-      setBalance(data.balance);
+      const data = await getPortfolio();
+      setPortfolio(data);
+      if (refreshDependents) setRefreshKey((k) => k + 1);
     } catch (err) {
-      console.error("Failed to fetch balance:", err);
+      console.error("Portfolio fetch failed:", err);
     }
-  };
+  }, []);
 
-  // ── WebSocket Connection ──
-  // Connect once when the user is authenticated.
-  // Auto-reconnect on disconnect.
+  useEffect(() => {
+    if (user && profile) refresh();
+  }, [user, profile, refresh]);
+
+  // WebSocket ticks remain the instant path. This poll is a safety net for an
+  // idle/disconnected Yahoo stream and refreshes valuation from a REST quote.
+  useEffect(() => {
+    if (!user || !profile) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") refresh(false);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [user, profile, refresh]);
+
   const connectWs = useCallback(() => {
-    // Don't reconnect if already connected or component unmounted
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
 
     const ws = connectTradeWebSocket(
-      // onMessage: Handle trade events from the Matching Engine
       (data) => {
+        if (data.type === "PRICE_TICK" && data.symbol && data.price > 0) {
+          setLivePrices((prev) => ({
+            ...prev,
+            [data.symbol]: data,
+          }));
+          setPortfolio((current) => {
+            if (!current) return current;
+
+            let openPnl = 0;
+            let netWorth = current.cashBalance;
+            let longExposure = 0;
+            let shortExposure = 0;
+            const positions = current.positions.map((position) => {
+              const price =
+                position.symbol === data.symbol
+                  ? Number(data.price)
+                  : Number(position.currentPrice ?? position.entryPrice);
+              const direction = position.positionType === "LONG" ? 1 : -1;
+              const pnl = (price - position.entryPrice) * position.quantity * direction;
+              const cost = position.entryPrice * position.quantity;
+              const marketValue = price * position.quantity;
+
+              openPnl += pnl;
+              if (position.positionType === "LONG") {
+                netWorth += marketValue;
+                longExposure += marketValue;
+              } else {
+                netWorth += (2 * position.entryPrice - price) * position.quantity;
+                shortExposure += cost;
+              }
+
+              return {
+                ...position,
+                currentPrice: price,
+                marketValue,
+                pnl,
+                pnlPercent: cost ? (pnl / cost) * 100 : 0,
+              };
+            });
+
+            return {
+              ...current,
+              positions,
+              openPnl,
+              netWorth,
+              longExposure,
+              shortExposure,
+            };
+          });
+        }
         if (data.type === "TRADE_EVENT") {
-          // Add to events array (TradeLog reads this)
           setWsEvents((prev) => [...prev, data]);
-
-          // If this event is for the current user, update balance
-          if (data.userId === user?.uid && data.newBalance !== undefined) {
-            setBalance(data.newBalance);
-          }
-
-          // Refresh order list to show updated statuses
-          setOrderRefresh((prev) => prev + 1);
+          refresh();
         }
       },
-      // onOpen
       () => setWsConnected(true),
-      // onClose: Auto-reconnect after 3 seconds
       () => {
         setWsConnected(false);
-        reconnectTimeoutRef.current = setTimeout(() => {
-          console.log("🔄 Reconnecting WebSocket...");
-          connectWs();
-        }, 3000);
+        reconnectTimeoutRef.current = setTimeout(() => connectWs(), 3000);
       }
     );
-
     wsRef.current = ws;
-  }, [user]);
+  }, [refresh]);
 
   useEffect(() => {
-    if (user && profile) {
-      connectWs();
-    }
-
+    if (user && profile) connectWs();
     return () => {
-      // Cleanup on unmount
-      if (wsRef.current) {
-        wsRef.current.close();
-      }
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-      }
+      wsRef.current?.close();
+      if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
     };
   }, [user, profile, connectWs]);
 
-  // Called when a new order is successfully placed
-  const handleOrderPlaced = () => {
-    setOrderRefresh((prev) => prev + 1);
-    fetchBalance(); // Refresh balance (soft check might have reserved funds)
+  const handleReset = async () => {
+    if (
+      !confirm(
+        "Wipe ALL orders, positions, and trade logs for everyone, and reset balances to ₹1,00,000?"
+      )
+    ) {
+      return;
+    }
+    setResetting(true);
+    try {
+      await resetGame();
+      await refresh();
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      setResetting(false);
+    }
   };
 
-  // Loading state
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
-        <div className="flex flex-col items-center gap-4">
-          <div className="w-10 h-10 border-2 border-accent-blue border-t-transparent rounded-full animate-spin" />
-          <p className="text-muted text-sm font-mono">Loading...</p>
-        </div>
+        <div className="w-10 h-10 border-2 border-accent-blue border-t-transparent rounded-full animate-spin" />
       </div>
     );
   }
 
-  // Not logged in
   if (!user) return null;
+
+  const openPnl = portfolio?.openPnl ?? 0;
 
   return (
     <div className="min-h-screen bg-background">
-      {/* Name modal for first-time users */}
       {needsName && <NameModal />}
 
-      {/* ── Header ── */}
       <header className="border-b border-card-border bg-card-bg/50 backdrop-blur-sm sticky top-0 z-40">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2">
-              <div
-                className={`w-2 h-2 rounded-full ${
-                  wsConnected ? "bg-accent-green pulse-dot" : "bg-accent-red"
-                }`}
-              />
-              <h1 className="text-lg font-bold bg-gradient-to-r from-accent-blue to-accent-green bg-clip-text text-transparent">
-                StockGame
-              </h1>
-            </div>
+            <div
+              className={`w-2 h-2 rounded-full ${
+                wsConnected ? "bg-accent-green pulse-dot" : "bg-accent-red"
+              }`}
+            />
+            <h1 className="text-lg font-bold bg-gradient-to-r from-accent-blue to-accent-green bg-clip-text text-transparent">
+              StockGame
+            </h1>
             <span className="text-[10px] text-muted hidden sm:inline px-2 py-0.5 rounded-full border border-card-border">
-              {wsConnected ? "🟢 Live" : "🔴 Offline"}
+              Spot · Short
             </span>
           </div>
 
           {profile && (
-            <div className="flex items-center gap-4">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={handleReset}
+                disabled={resetting}
+                className="hidden sm:inline text-[10px] text-muted hover:text-accent-amber px-2 py-1 border border-card-border rounded-lg"
+              >
+                {resetting ? "Resetting…" : "Reset game"}
+              </button>
               <div className="text-right">
-                <p className="text-sm font-medium text-foreground">
-                  {profile.name}
-                </p>
-                <p className="text-xs font-mono text-accent-green">
-                  ₹
-                  {(balance !== null ? balance : profile.balance)
-                    .toLocaleString("en-IN", {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}
-                </p>
+                <p className="text-sm font-medium">{profile.name}</p>
+                <p className="text-[10px] text-muted font-mono">Cash wallet</p>
               </div>
               <button
                 onClick={logout}
-                className="text-xs text-muted hover:text-accent-red transition-colors px-3 py-1.5 rounded-lg border border-card-border hover:border-accent-red/30"
+                className="text-xs text-muted hover:text-accent-red px-3 py-1.5 rounded-lg border border-card-border"
               >
                 Logout
               </button>
@@ -188,22 +220,53 @@ export default function HomePage() {
         </div>
       </header>
 
-      {/* ── Dashboard Grid ── */}
       {profile && (
-        <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Left: Order Form */}
-            <div className="lg:col-span-1">
-              <OrderForm onOrderPlaced={handleOrderPlaced} />
+        <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+          {/* Summary strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="glass-card p-4">
+              <p className="text-[10px] uppercase tracking-wider text-muted">Net Worth</p>
+              <p className="text-2xl font-bold font-mono text-accent-blue mt-1">
+                {fmt(portfolio?.netWorth ?? profile.balance)}
+              </p>
+            </div>
+            <div className="glass-card p-4">
+              <p className="text-[10px] uppercase tracking-wider text-muted">Cash Balance</p>
+              <p className="text-2xl font-bold font-mono mt-1">
+                {fmt(portfolio?.cashBalance ?? profile.balance)}
+              </p>
+            </div>
+            <div className="glass-card p-4">
+              <p className="text-[10px] uppercase tracking-wider text-muted">
+                Open P&L
+              </p>
+              <p
+                className={`text-2xl font-bold font-mono mt-1 ${
+                  openPnl >= 0 ? "text-accent-green" : "text-accent-red"
+                }`}
+              >
+                {openPnl >= 0 ? "+" : ""}
+                {fmt(openPnl)}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="lg:col-span-4 space-y-4">
+              <TradeTicket
+                cashBalance={portfolio?.cashBalance}
+                onPlaced={refresh}
+                livePrices={livePrices}
+              />
+              <WatchlistPanel refreshKey={refreshKey} livePrices={livePrices} />
             </div>
 
-            {/* Center: Your Orders */}
-            <div className="lg:col-span-1">
-              <OrderList refreshTrigger={orderRefresh} />
+            <div className="lg:col-span-4">
+              <PortfolioPanel portfolio={portfolio} onChanged={refresh} />
             </div>
 
-            {/* Right: Live Trade Feed */}
-            <div className="lg:col-span-1">
+            <div className="lg:col-span-4 space-y-4">
+              <LeaderboardPanel refreshKey={refreshKey} />
               <TradeLog wsEvents={wsEvents} />
             </div>
           </div>

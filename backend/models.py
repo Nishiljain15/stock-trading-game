@@ -1,136 +1,170 @@
 """
-Pydantic Models — Request & Response Schemas
-==============================================
-Pydantic models serve two purposes:
-1. VALIDATION — FastAPI automatically rejects requests that don't match
-   the schema (wrong types, missing fields, values out of range).
-2. DOCUMENTATION — FastAPI uses these to generate the /docs page with
-   exact request/response examples.
-
-Why is this important for a trading app?
-----------------------------------------
-Imagine a user sends quantity: -5 or entryPrice: "hello". Without
-validation, that garbage data goes straight into Firestore and corrupts
-the game. Pydantic catches it at the API boundary.
+Pydantic models for spot + short trading.
 """
 
 from enum import Enum
 from typing import Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from datetime import datetime
 
 
-# ---------------------------------------------------------------------------
-# Enums — constrain values to a fixed set
-# ---------------------------------------------------------------------------
+class PositionType(str, Enum):
+    LONG = "LONG"
+    SHORT = "SHORT"
 
-class OrderSide(str, Enum):
-    """BUY or SELL — no other values allowed."""
-    BUY = "BUY"
-    SELL = "SELL"
+
+class OrderAction(str, Enum):
+    OPEN = "OPEN"
+    CLOSE = "CLOSE"
 
 
 class OrderStatus(str, Enum):
-    """
-    Order lifecycle:
-    PENDING     → waiting for entry price to be hit
-    ENTRY_HIT   → position is active (entry price was touched)
-    TARGET_HIT  → profit booked (target price was touched)
-    STOPLOSS_HIT → loss cut (stop-loss price was touched)
-    """
     PENDING = "PENDING"
-    ENTRY_HIT = "ENTRY_HIT"
-    TARGET_HIT = "TARGET_HIT"
-    STOPLOSS_HIT = "STOPLOSS_HIT"
+    EXECUTED = "EXECUTED"
+    CANCELED = "CANCELED"
 
 
-# ---------------------------------------------------------------------------
-# Request Models — what the frontend sends us
-# ---------------------------------------------------------------------------
+class PositionStatus(str, Enum):
+    OPEN = "OPEN"
+    CLOSED = "CLOSED"
+
+
+# ── Requests ──────────────────────────────────────────────────────────────
+
 
 class PlaceOrderRequest(BaseModel):
-    """
-    Request body for placing a new order.
+    """Open a LONG or SHORT with a limit entry + compulsory SL/TP."""
 
-    Example for a BUY order on Reliance:
-    - symbol: "RELIANCE.NS"
-    - side: "BUY"
-    - quantity: 10
-    - entryPrice: 2450.00  (buy when price drops to this)
-    - targetPrice: 2500.00 (sell for profit at this)
-    - stopLoss: 2420.00    (sell to cut loss at this)
-    """
-    symbol: str = Field(
-        ...,
-        min_length=1,
-        max_length=30,
-        description="NSE stock symbol, e.g. RELIANCE.NS",
-        examples=["RELIANCE.NS", "TCS.NS", "INFY.NS"],
-    )
-    side: OrderSide = Field(
-        ...,
-        description="BUY or SELL",
-    )
-    quantity: int = Field(
-        ...,
-        gt=0,
-        le=1000,
-        description="Number of shares (1-1000)",
-    )
-    entryPrice: float = Field(
-        ...,
-        gt=0,
-        description="Price at which the order triggers",
-    )
-    targetPrice: float = Field(
-        ...,
-        gt=0,
-        description="Price at which profit is booked",
-    )
-    stopLoss: float = Field(
-        ...,
-        gt=0,
-        description="Price at which loss is cut",
+    symbol: str = Field(..., min_length=1, max_length=30)
+    positionType: PositionType
+    quantity: int = Field(..., gt=0, le=10000)
+    entryPrice: float = Field(..., gt=0, description="Limit price — fills when market reaches it")
+    targetPrice: float = Field(..., gt=0)
+    stopLoss: float = Field(..., gt=0)
+
+    @model_validator(mode="after")
+    def validate_levels(self):
+        if self.positionType == PositionType.LONG:
+            if self.targetPrice <= self.entryPrice:
+                raise ValueError("LONG: target must be above entry")
+            if self.stopLoss >= self.entryPrice:
+                raise ValueError("LONG: stop-loss must be below entry")
+        else:
+            if self.targetPrice >= self.entryPrice:
+                raise ValueError("SHORT: target must be below entry")
+            if self.stopLoss <= self.entryPrice:
+                raise ValueError("SHORT: stop-loss must be above entry")
+        return self
+
+
+class ClosePositionRequest(BaseModel):
+    """Market exit — full or partial."""
+
+    quantity: Optional[int] = Field(
+        None, gt=0, description="Omit or null to close the full position"
     )
 
 
-# ---------------------------------------------------------------------------
-# Response Models — what we send back to the frontend
-# ---------------------------------------------------------------------------
+class WatchlistRequest(BaseModel):
+    symbol: str = Field(..., min_length=1, max_length=30)
+
+
+# ── Responses ─────────────────────────────────────────────────────────────
+
 
 class OrderResponse(BaseModel):
-    """Full order object returned after placement or in listings."""
     id: str
     userId: str
     userName: str
     symbol: str
-    side: OrderSide
+    action: OrderAction
+    positionType: PositionType
     quantity: int
-    entryPrice: float
-    targetPrice: float
-    stopLoss: float
+    limitPrice: float
+    targetPrice: Optional[float] = None
+    stopLoss: Optional[float] = None
     status: OrderStatus
+    positionId: Optional[str] = None
+    filledPrice: Optional[float] = None
     createdAt: Optional[datetime] = None
     executedAt: Optional[datetime] = None
+    canceledAt: Optional[datetime] = None
+
+
+class PositionResponse(BaseModel):
+    id: str
+    userId: str
+    userName: str
+    symbol: str
+    positionType: PositionType
+    quantity: int
+    entryPrice: float
+    currentPrice: Optional[float] = None
     pnl: Optional[float] = None
+    pnlPercent: Optional[float] = None
+    marketValue: Optional[float] = None
+    targetPrice: float
+    stopLoss: float
+    status: PositionStatus
+    openedAt: Optional[datetime] = None
+    closedAt: Optional[datetime] = None
+    realizedPnl: Optional[float] = None
+
+
+class PortfolioSummary(BaseModel):
+    uid: str
+    name: str
+    cashBalance: float
+    netWorth: float
+    openPnl: float
+    longExposure: float
+    shortExposure: float
+    positions: list[PositionResponse]
+    pendingOrders: list[OrderResponse]
 
 
 class BalanceResponse(BaseModel):
-    """User's current wallet balance."""
     uid: str
     name: str
     balance: float
+    watchlist: list[str] = []
 
 
 class TradeLogEntry(BaseModel):
-    """A single entry in the global trade feed."""
     id: str
-    orderId: str
+    orderId: Optional[str] = None
+    positionId: Optional[str] = None
     userId: str
     userName: str
     symbol: str
-    side: str
+    positionType: Optional[str] = None
     event: str
+    quantity: Optional[int] = None
     price: float
     pnl: Optional[float] = None
     timestamp: Optional[datetime] = None
+
+
+class LeaderboardEntry(BaseModel):
+    uid: str
+    name: str
+    netWorth: float
+    cashBalance: float
+    openPnl: float
+    rank: int
+    positions: list[PositionResponse] = []
+
+
+class ChartBar(BaseModel):
+    time: str
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: Optional[float] = None
+
+
+class ChartResponse(BaseModel):
+    symbol: str
+    interval: str
+    bars: list[ChartBar]

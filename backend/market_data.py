@@ -204,6 +204,7 @@ class YahooFinanceClient:
         self._symbols: set[str] = set()
         self._ws: Optional[Any] = None
         self._running = False
+        self._symbols_changed = asyncio.Event()
 
     async def start(self):
         """
@@ -237,22 +238,26 @@ class YahooFinanceClient:
             await self._ws.close()
 
     def load_symbols_from_firestore(self):
-        """
-        Query Firestore for all symbols that have PENDING or ENTRY_HIT orders.
-        These are the symbols we need live price data for.
-        """
-        orders = db.collection("orders").where(
-            filter=FieldFilter("status", "in", ["PENDING", "ENTRY_HIT"])
-        ).stream()
-
+        """Symbols from pending orders and open positions."""
         symbols = set()
-        for doc in orders:
-            data = doc.to_dict()
-            symbol = data.get("symbol", "")
+
+        for doc in db.collection("orders").where(
+            filter=FieldFilter("status", "==", "PENDING")
+        ).stream():
+            symbol = doc.to_dict().get("symbol", "")
             if symbol:
                 symbols.add(symbol)
 
-        self._symbols = symbols
+        for doc in db.collection("positions").where(
+            filter=FieldFilter("status", "==", "OPEN")
+        ).stream():
+            symbol = doc.to_dict().get("symbol", "")
+            if symbol:
+                symbols.add(symbol)
+
+        # Keep symbols requested by a live trade ticket/watchlist too. Replacing
+        # the set here caused those subscriptions to disappear after reconnect.
+        self._symbols.update(symbols)
         print(f"📊 Active symbols from Firestore: {symbols or '{none}'}")
 
     async def add_symbol(self, symbol: str):
@@ -263,6 +268,7 @@ class YahooFinanceClient:
         symbol = symbol.upper()
         if symbol not in self._symbols:
             self._symbols.add(symbol)
+            self._symbols_changed.set()
             if self._ws:
                 try:
                     await self._ws.send(json.dumps({"subscribe": [symbol]}))
@@ -280,7 +286,13 @@ class YahooFinanceClient:
 
         if not self._symbols:
             print("📊 No active symbols to track. Checking again in 30s...")
-            await asyncio.sleep(30)
+            self._symbols_changed.clear()
+            if self._symbols:
+                return
+            try:
+                await asyncio.wait_for(self._symbols_changed.wait(), timeout=30)
+            except asyncio.TimeoutError:
+                pass
             return
 
         print(f"📊 Connecting to Yahoo Finance WS...")

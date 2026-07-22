@@ -53,9 +53,25 @@ export function AuthProvider({ children }) {
           setProfile(userSnap.data());
           setNeedsName(false);
         } else {
-          // First-time user — no profile yet
-          setProfile(null);
-          setNeedsName(true);
+          // First-time user — no profile yet.
+          // If they signed in with Google, we can use their display name
+          // to auto-create the profile (skip the name modal).
+          if (firebaseUser.displayName) {
+            const profileData = {
+              name: firebaseUser.displayName,
+              balance: INITIAL_BALANCE,
+              email: firebaseUser.email || null,
+              watchlist: [],
+              createdAt: serverTimestamp(),
+            };
+            await setDoc(userDocRef, profileData);
+            setProfile(profileData);
+            setNeedsName(false);
+          } else {
+            // No display name (e.g., phone auth) — show the name modal
+            setProfile(null);
+            setNeedsName(true);
+          }
         }
       } else {
         // Logged out
@@ -83,6 +99,7 @@ export function AuthProvider({ children }) {
       name: name.trim(),
       balance: INITIAL_BALANCE,
       phone: user.phoneNumber,
+      watchlist: [],
       createdAt: serverTimestamp(),
     };
 

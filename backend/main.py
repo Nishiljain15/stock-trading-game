@@ -62,6 +62,56 @@ async def lifespan(app: FastAPI):
     # 2. Wire the engine as the tick handler (replaces the placeholder)
     yahoo_client.on_tick = engine.on_tick
 
+    # 2b. Evaluate pending orders against current REST prices in the background
+    # so a slow/unavailable Yahoo response never blocks API startup.
+    async def _seed_prices():
+        import yfinance as yf
+
+        remaining = set(engine.tracked_symbols)
+        max_attempts = 3
+
+        for attempt in range(1, max_attempts + 1):
+            if not remaining:
+                return
+
+            for symbol in list(remaining):
+                try:
+                    price = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            lambda sym=symbol: getattr(
+                                yf.Ticker(sym).fast_info, "last_price", None
+                            )
+                        ),
+                        timeout=5,
+                    )
+                    if price and price > 0:
+                        await engine.on_tick({"symbol": symbol, "price": float(price)})
+                        remaining.remove(symbol)
+                        print(f"⚡ Seeded {symbol} @ {price}")
+                    else:
+                        print(f"⚠️  No seed price available for {symbol}")
+                except asyncio.TimeoutError:
+                    print(
+                        f"⚠️  Seed price timed out for {symbol} "
+                        f"(attempt {attempt}/{max_attempts})"
+                    )
+                except Exception as e:
+                    print(
+                        f"⚠️  Seed price failed for {symbol} "
+                        f"(attempt {attempt}/{max_attempts}): {e}"
+                    )
+
+            if remaining and attempt < max_attempts:
+                await asyncio.sleep(10)
+
+        if remaining:
+            print(
+                f"⚠️  Initial price unavailable for {sorted(remaining)}; "
+                "the live Yahoo stream will keep retrying."
+            )
+
+    seed_task = asyncio.create_task(_seed_prices())
+
     # 3. Launch Yahoo Finance WebSocket as a background task
     yahoo_task = asyncio.create_task(yahoo_client.start())
     print("📊 Yahoo Finance background task launched.")
@@ -71,7 +121,12 @@ async def lifespan(app: FastAPI):
     # ── SHUTDOWN ──
     print("🛑 StockGame Engine shutting down...")
     await yahoo_client.stop()
+    seed_task.cancel()
     yahoo_task.cancel()
+    try:
+        await seed_task
+    except asyncio.CancelledError:
+        pass
     try:
         await yahoo_task
     except asyncio.CancelledError:
@@ -85,8 +140,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="StockGame Engine",
-    version="0.3.0",
-    description="Real-time virtual stock trading engine with Firebase & WebSockets",
+    version="0.5.0",
+    description="Spot + short trading simulator with live NSE prices",
     lifespan=lifespan,
 )
 
@@ -101,12 +156,16 @@ app = FastAPI(
 
 frontend_url = os.getenv("FRONTEND_URL", "http://localhost:3000")
 
+# Browsers treat localhost and 127.0.0.1 as different origins — allow both in dev.
+_dev_origins = {
+    frontend_url,
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+}
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        frontend_url,
-        "http://localhost:3000",  # Dev fallback
-    ],
+    allow_origins=list(_dev_origins),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -159,7 +218,7 @@ async def health_check():
     return {
         "status": "ok",
         "service": "stockgame-engine",
-        "version": "0.4.0",
+        "version": "0.5.0",
         "firebase": db is not None,
         "ws_clients": manager.client_count,
         "active_orders": engine.active_order_count,

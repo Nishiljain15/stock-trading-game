@@ -51,21 +51,46 @@ async def get_current_user(
     token = credentials.credentials
 
     try:
-        decoded_token = auth.verify_id_token(token)
+        # check_revoked=False avoids an extra network call to Firebase
+        # and prevents issues when the revocation check itself fails
+        decoded_token = auth.verify_id_token(token, check_revoked=False)
         return decoded_token
 
     except auth.ExpiredIdTokenError:
+        print("🔑 AUTH ERROR: Token has expired")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token has expired. Please login again.",
         )
-    except auth.InvalidIdTokenError:
+    except auth.RevokedIdTokenError:
+        print("🔑 AUTH ERROR: Token has been revoked")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has been revoked. Please login again.",
+        )
+    except auth.InvalidIdTokenError as e:
+        print(f"🔑 AUTH ERROR: InvalidIdTokenError — {e}")
+        print(f"🔑 Token prefix: {token[:50]}...")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication token.",
         )
-    except Exception:
+    except auth.CertificateFetchError as e:
+        print(f"🔑 AUTH ERROR: CertificateFetchError — {e}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not verify token (certificate fetch failed). Check network.",
+        )
+    except ValueError as e:
+        print(f"🔑 AUTH ERROR: ValueError — {e}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token format.",
+        )
+    except Exception as e:
+        print(f"🔑 AUTH ERROR: {type(e).__name__} — {e}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials.",
         )
+

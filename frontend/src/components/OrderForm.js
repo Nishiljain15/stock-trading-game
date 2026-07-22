@@ -11,8 +11,8 @@
 
 "use client";
 
-import { useState } from "react";
-import { placeOrder } from "@/lib/api";
+import { useState, useEffect, useRef } from "react";
+import { placeOrder, getStockPrice } from "@/lib/api";
 
 const POPULAR_SYMBOLS = [
   "RELIANCE.NS",
@@ -35,6 +35,39 @@ export default function OrderForm({ onOrderPlaced }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const [priceLoading, setPriceLoading] = useState(false);
+  const [livePrice, setLivePrice] = useState(null);
+  const debounceRef = useRef(null);
+
+  // Auto-fetch current price when symbol changes
+  const fetchPrice = async (sym) => {
+    if (!sym || sym.length < 3) {
+      setLivePrice(null);
+      return;
+    }
+    setPriceLoading(true);
+    try {
+      const data = await getStockPrice(sym);
+      setLivePrice(data);
+      // Auto-fill entry price with current market price
+      setEntryPrice(String(data.price));
+    } catch {
+      setLivePrice(null);
+    } finally {
+      setPriceLoading(false);
+    }
+  };
+
+  // Debounced price lookup — waits 600ms after user stops typing
+  useEffect(() => {
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    if (symbol.length >= 3) {
+      debounceRef.current = setTimeout(() => fetchPrice(symbol), 600);
+    } else {
+      setLivePrice(null);
+    }
+    return () => clearTimeout(debounceRef.current);
+  }, [symbol]);
 
   const resetForm = () => {
     setSymbol("");
@@ -151,13 +184,31 @@ export default function OrderForm({ onOrderPlaced }) {
               <button
                 key={s}
                 type="button"
-                onClick={() => setSymbol(s)}
+                onClick={() => {
+                  setSymbol(s);
+                  fetchPrice(s);
+                }}
                 className="text-[10px] px-2 py-0.5 rounded-full bg-input-bg border border-input-border text-muted hover:text-accent-blue hover:border-accent-blue/30 transition-colors"
               >
                 {s.replace(".NS", "")}
               </button>
             ))}
           </div>
+          {/* Live price indicator */}
+          {priceLoading && (
+            <div className="flex items-center gap-1.5 mt-2 text-[10px] text-muted">
+              <span className="w-3 h-3 border border-accent-blue border-t-transparent rounded-full animate-spin" />
+              Fetching price...
+            </div>
+          )}
+          {livePrice && !priceLoading && (
+            <div className="mt-2 p-2 rounded-lg bg-accent-blue/5 border border-accent-blue/10 text-[10px] font-mono">
+              <span className="text-muted">LTP: </span>
+              <span className="text-accent-blue font-bold">₹{livePrice.price.toLocaleString("en-IN")}</span>
+              <span className="text-muted ml-2">H: ₹{livePrice.dayHigh.toLocaleString("en-IN")}</span>
+              <span className="text-muted ml-2">L: ₹{livePrice.dayLow.toLocaleString("en-IN")}</span>
+            </div>
+          )}
         </div>
 
         {/* Side toggle */}

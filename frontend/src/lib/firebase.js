@@ -17,14 +17,18 @@ import { initializeApp } from "firebase/app";
 import { getAuth } from "firebase/auth";
 import { getFirestore } from "firebase/firestore";
 
+
 const firebaseConfig = {
-  apiKey: "YOUR_API_KEY",
-  authDomain: "YOUR_PROJECT_ID.firebaseapp.com",
-  projectId: "YOUR_PROJECT_ID",
-  storageBucket: "YOUR_PROJECT_ID.firebasestorage.app",
-  messagingSenderId: "YOUR_SENDER_ID",
-  appId: "YOUR_APP_ID",
+  apiKey: "AIzaSyDGzkgmXDiqZ6tNBTS6mX0fADS9gX3X2hU",
+  authDomain: "myproj-16779.firebaseapp.com",
+  databaseURL: "https://myproj-16779-default-rtdb.firebaseio.com",
+  projectId: "myproj-16779",
+  storageBucket: "myproj-16779.firebasestorage.app",
+  messagingSenderId: "271380128918",
+  appId: "1:271380128918:web:b32eb9ac7eba98aed90eb7",
+  measurementId: "G-9LGC8VY0C4"
 };
+
 
 const app = initializeApp(firebaseConfig);
 
